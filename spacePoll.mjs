@@ -118,7 +118,7 @@ export async function pollSpaceView({ room, mk, sinceEtag, sinceCount = 0 } = {}
     if (all.length === 0 && sealedHasBoxes(sealed)) return { status: 422, etag, changed: true, reason: 'undecodable' } // v3: every box refused the key (see sealedHasBoxes)
     const from = Number.isInteger(sinceCount) && sinceCount > 0 ? Math.min(sinceCount, all.length) : 0
     const pg = pageEntries(all.slice(from), from, etag) // paged like the sealed view (see pageV3): version = the page's end, a paging etag while more remains
-    return withPartial({ status: 200, etag: pg.etag, changed: true, version: pg.more ? pg.version : all.length, entries: pg.entries, ...(pg.more ? { more: true } : {}) })
+    return withPartial({ status: 200, etag: pg.etag, changed: true, version: pg.more ? pg.version : all.length, entries: pg.entries, ...(pg.more ? { more: true, total: all.length } : {}) }) // total (additive): how many the whole ledger holds — an unread count across pages (side sweep: room-unread-count-stops-at-first-page)
   } finally {
     setKey(null) // DROP mk — never held between polls
   }
@@ -137,7 +137,7 @@ export async function pollSpaceView({ room, mk, sinceEtag, sinceCount = 0 } = {}
  *  it — the reader proves the key fits rather than taking the server's word. Serving ciphertext to an un-keyed caller
  *  reveals nothing (the same reasoning as op:'sealed'), but callers must still apply the room's READ GATE — see
  *  EMAIL_GATED_OPS in spaceService: for an email-gated Space, holding mk must not by itself buy the bytes. */
-export async function pollSealedView({ room, sinceEtag, sinceCount } = {}, deps = {}) {
+export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit } = {}, deps = {}) {
   const { getPartial = getPartialRaw, getDeviceCall = getDeviceCallRaw, getNotif = getNotifRaw } = deps
   if (!room) return { status: 400 }
   // The IN-PROGRESS reply rides EVERY response, including the unchanged one. While a reply is still being written the
@@ -158,14 +158,18 @@ export async function pollSealedView({ room, sinceEtag, sinceCount } = {}, deps 
   // v3 per-entry ledger → hand back only boxes[sinceCount:] + the total count (a pure index slice, still content-blind:
   // no key touched). v1/v2 are one opaque blob (sliceRawV3 → null) → return the whole thing, exactly as before. So this
   // is a no-op on today's data and only kicks in once the writer emits v3 (reader-first — clients must accept a slice first).
-  const slice = sliceRawV3(sealed, sinceCount)
+  const sliced = sliceRawV3(sealed, sinceCount, { sinceEdit })
+  // `edits` (round 8, additive): which entries the reader holds were changed in place since its `sinceEdit`, with their sealed boxes —
+  // so a reaction removed on a message far back reaches every open reader (agent/ledgerEdits.mjs). Only to a reader that sent one.
+  const { edits, ...slice } = sliced || {}
+  const withEdits = (o) => (edits ? { ...o, edits } : o)
   // `done` rides along when the ledger records one: a peer drops its thinking indicator the moment this
   // ADVANCES, which is the only event a SILENT turn produces. Absent on v1/v2 → the client falls back.
-  if (slice) {
+  if (sliced) {
     const pg = pageV3(slice, etag)
     // `done` only with the LAST page: on a partial page it could point past `count`, and the client reads it as
     // "entries through a completed turn" relative to what it holds.
-    return withPartial({ status: 200, etag: pg.etag, changed: true, sealed: JSON.stringify(pg.slice), from: pg.slice.from, count: pg.slice.count, ...(pg.more ? { more: true } : {}), ...(pg.more || slice.done === undefined ? {} : { done: slice.done }) })
+    return withPartial(withEdits({ status: 200, etag: pg.etag, changed: true, sealed: JSON.stringify(pg.slice), from: pg.slice.from, count: pg.slice.count, ...(pg.more ? { more: true, total: slice.count } : {}), ...(pg.more || slice.done === undefined ? {} : { done: slice.done }) })) // total (additive): the whole ledger's count, past this page (side sweep: room-unread-count-stops-at-first-page)
   }
   if (sealed.length > PAGE_MAX_BYTES) return withPartial({ status: 413, etag, changed: true, reason: 'ledger_too_large', bytes: sealed.length }) // a legacy single blob cannot be paged — say so, rather than let the runtime fail the response
   return withPartial({ status: 200, etag, changed: true, sealed })

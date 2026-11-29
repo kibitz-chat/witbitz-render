@@ -12,6 +12,7 @@ import { seal, open, isEnvelope } from './envelope.mjs'
 import { getRoomKey, setRoomKey, hasAnyKey } from './roomKey.mjs'
 import { isV3, sealEntry, openEntry, readLedgerEntries, ledgerAad } from './spaceLedgerV3.mjs'
 import { parseV4Header, readAllSegments, tailTag, tagFromTail, writeGeneration, appendOnce, closeGeneration, rewriteSegments, touchHeader } from './ledgerSegments.mjs' // v4: the ledger in segments (docs/ledger-segments.md)
+import { recordEdits } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
 import { notifForEntry } from './notif.mjs' // Phase-4: seal the newest entry's preview under NK for content-free-but-rich push
 
 const BUCKET = process.env.MEMORY_BUCKET || ''
@@ -338,7 +339,7 @@ async function assembleLedger(room, body) {
   const h = parseV4Header(body)
   if (!h) return body
   const all = await readAllSegments(ledgerIo(room), h)
-  return JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}) })
+  return JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}), ...(h.ed ? { ed: h.ed } : {}) }) // ed: the header's edit record (ledgerEdits.mjs)
 }
 // The IN-PROGRESS reply, so a reader can start reading before the turn finishes. Stored as an already-SEALED box and
 // served verbatim: pollsealed is deliberately keyless, so the server must never be able to read this either. Separate
@@ -366,17 +367,23 @@ export const tempKeyMatchesRoom = (key, room) => {
 }
 export async function purgeRoom(room) {
   if (!TEMP_BUCKET || !isTempRoom(room)) return { skipped: true, deleted: 0 } // NEVER a durable room / durable bucket
-  let token, deleted = 0
+  let token, deleted = 0, failed = 0, tried = 0
   const { client, ListObjectsV2Command, DeleteObjectsCommand } = await s3api()
   do {
     const list = await client.send(new ListObjectsV2Command({ Bucket: TEMP_BUCKET, ContinuationToken: token }))
     const victims = (list.Contents || []).filter((o) => tempKeyMatchesRoom(o.Key, room)).map((o) => ({ Key: o.Key }))
     for (let i = 0; i < victims.length; i += 1000) {
       const batch = victims.slice(i, i + 1000)
-      if (batch.length) { await client.send(new DeleteObjectsCommand({ Bucket: TEMP_BUCKET, Delete: { Objects: batch, Quiet: true } })); deleted += batch.length }
+      if (!batch.length) continue
+      // the store answers a batch with PER-OBJECT errors (roomPurgeAws.mjs reads them too): those objects are still there
+      const r = await client.send(new DeleteObjectsCommand({ Bucket: TEMP_BUCKET, Delete: { Objects: batch, Quiet: true } }))
+      const errs = ((r && r.Errors) || []).length
+      tried += batch.length; failed += errs; deleted += batch.length - errs
     }
     token = list.IsTruncated ? list.NextContinuationToken : undefined
   } while (token)
+  // not all gone: throw, so the reaper keeps the room's row and tries again on its next run (spacesTempReaper.mjs)
+  if (failed) throw new Error(`temp purge: ${failed} of ${tried} objects were not deleted`)
   return { skipped: false, deleted }
 }
 
@@ -549,10 +556,10 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
       await new Promise((res) => setTimeout(res, 5 + Math.floor(Math.random() * 25) * (1 + Math.min(attempt, 6))))
       continue
     }
-    let prevBoxes = [], prevDone = null
+    let prevBoxes = [], prevDone = null, prevEd = null
     if (read.body != null) {
       let p = null; try { p = JSON.parse(read.body) } catch { p = null }
-      if (isV3(p)) { prevBoxes = p.boxes; if (Number.isInteger(p.done)) prevDone = p.done }
+      if (isV3(p)) { prevBoxes = p.boxes; if (Number.isInteger(p.done)) prevDone = p.done; if (p.ed) prevEd = p.ed } // ed: the edit record rides every append (ledgerEdits.mjs)
       else if (read.body) {
         // A legacy v1/v2 blob: migrate it here, exactly as putLedgerV3 does — decode, seal every entry once at its index.
         let legacy = []
@@ -583,8 +590,8 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
       // With the writer flag on, the room is CONVERTED here: its boxes (old + new) as a fresh generation, then the header
       // CAS'd over the v3 body it was read from — a concurrent v3 append makes it lose and retry, never overwrite.
       const body = SEGMENTS_WRITE
-        ? JSON.stringify(await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined))
-        : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}) })
+        ? JSON.stringify({ ...await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined), ...(prevEd ? { ed: prevEd } : {}) })
+        : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}), ...(prevEd ? { ed: prevEd } : {}) })
       wrote = await writeObjectIf(key, body, read.etag)
     } catch (e) { return { ok: false, reason: 'write_failed', err: String((e && e.message) || e).slice(0, 120) } }
     if (wrote) {
@@ -625,13 +632,16 @@ export async function rewriteLedgerEntries(room, replace) {
     try {
       let gen = v4
       for (let pass = 0; pass < 3; pass++) {
+        const edited = new Set() // which boxes this edit rewrote: the header's edit record names them (ledgerEdits.mjs)
         const n = await rewriteSegments(ledgerIo(room), gen, async (box, i) => {
           const aad = ledgerAad(room, i)
           const e = await openEntry(box, { mk, aad }); if (e == null) return null
           const next = await replace(e, i); if (!next) return null
-          return sealEntry(next, { mk, aad: LEDGER_AAD_WRITE ? aad : null })
+          const sealed = await sealEntry(next, { mk, aad: LEDGER_AAD_WRITE ? aad : null })
+          if (sealed != null) edited.add(i)
+          return sealed
         })
-        if (n) { try { await touchHeader(ledgerIo(room)) } catch { /* the edit stands; peers see it on the next change */ } } // the poll tag must move: peers refresh reactions on "changed, nothing new"
+        if (n) { try { await touchHeader(ledgerIo(room), { mutate: (h) => ({ ...h, ed: recordEdits(h.ed, [...edited]) }) }) } catch { /* the edit stands; peers see it on the next change */ } } // the poll tag must move: peers refresh reactions on "changed, nothing new" — and the record says which entries (side sweep: reaction-refresh-misses-edited-history)
         let now = null; try { now = parseV4Header((await readObjectV(ledgerKey(room))).body) } catch { now = null }
         if (!now || now.gen === gen.gen) return n
         gen = now // switched under the edit: make it again where the room reads
@@ -644,6 +654,7 @@ export async function rewriteLedgerEntries(room, replace) {
   if (!isV3(p)) return 0
   const boxes = p.boxes.slice()
   let n = 0
+  const edited = [] // which boxes were rewritten: the wrapper's edit record names them (ledgerEdits.mjs)
   try {
     for (let i = 0; i < boxes.length; i++) {
       const aad = ledgerAad(room, i) // a bound box needs it; a legacy box ignores it
@@ -653,10 +664,10 @@ export async function rewriteLedgerEntries(room, replace) {
       if (!next) continue
       const box = await sealEntry(next, { mk, aad: LEDGER_AAD_WRITE ? aad : null })
       if (box == null) return 0
-      boxes[i] = box; n++
+      boxes[i] = box; n++; edited.push(i)
     }
     if (!n) return 0
-    if (await writeObjectIf(ledgerKey(room), JSON.stringify({ ...p, boxes }), read.etag)) return n
+    if (await writeObjectIf(ledgerKey(room), JSON.stringify({ ...p, boxes, ed: recordEdits(p.ed, edited) }), read.etag)) return n
   } catch (e) {
     console.log('  ledger rewrite failed:', e && e.message)
     return 0
@@ -789,7 +800,7 @@ export async function getLedgerRawV(room) {
     const v4 = parseV4Header(body)
     if (!v4) return { body, tag: etag }
     const all = await readAllSegments(ledgerIo(room), v4) // the tag names the TAIL: an append changes only that segment
-    return { body: JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}) }), tag: tagFromTail(etag, all.tail) }
+    return { body: JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}), ...(v4.ed ? { ed: v4.ed } : {}) }), tag: tagFromTail(etag, all.tail) }
   } catch {
     return { body: null, tag: null }
   }
@@ -836,7 +847,7 @@ export async function getEnclaveLedgerRaw(room) {
     if (!v4) return body
     // a SEGMENTED confidential ledger: the same segments, under the parent's flattened keys (read-only here)
     const all = await readAllSegments({ headerKey: ledgerKey(room), segKey: (gen, i) => segKey(room, gen, i), read }, v4)
-    return JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}) })
+    return JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}), ...(v4.ed ? { ed: v4.ed } : {}) })
   } catch {
     return null // NoSuchKey / absent → no stored ledger (same as getLedgerRaw)
   }

@@ -10,7 +10,7 @@ import { isLaneCopy } from '../spaces/public/roomName.js' // the one rule for a 
 import { runWithTurnUsage, turnUsageRecord } from './turnUsage.mjs' // the reply's sealed usage record (docs/tenant-billing.md § 8.1)
 import { runWithTurnEvidence, envStampSigner, certifyReply } from './turnCert.mjs' // the reply's signed TURN CERTIFICATE in an enclave (docs/turn-certificates.md)
 import { logRoom } from './logRoom.mjs' // a log names a room by a hash, never the id (the log privacy audit)
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { fileId } from './readFile.mjs' // a shared file's stable id, shown in context beside its name
 import { getLedger, readLedgerDefinitive, putLedger, appendLedger, rewriteLedgerEntries, getDoc, putDoc, putPartial, putStopSig, getStopSig, ledgerV3WriteEnabled, claimTurnId } from './sessionStore.mjs'
 import { getRoomKey } from './roomKey.mjs'
@@ -32,9 +32,12 @@ const SPEAKER_KINDS = new Set(['text', 'media', 'mcp'])
 // `memberEntry` is the turn's own member message (already early-published); `reseal` = its describe-once caption
 // arrived after that publish, so the stored box is rewritten IN PLACE by id (rewriteLedgerEntries keeps every box a
 // concurrent writer appended meanwhile — a whole-ledger reseal from this turn's log would have dropped them).
+// …and only the CAPTION lands (side sweep: photo-caption-overwrites-stored-reactions): the stored entry is kept as it is now — a
+// reaction saved while the photo was being described stays — with the turn's captioned images in place of its own.
+const withCaption = (memberEntry) => (e) => (e && e.id != null && String(e.id) === String(memberEntry.id)) ? { ...e, images: memberEntry.images } : null
 async function resolved(room, memberEntry, reseal) {
   try {
-    if (reseal && memberEntry && memberEntry.id != null) await rewriteLedgerEntries(room, (e) => (e && e.id != null && String(e.id) === String(memberEntry.id)) ? memberEntry : null)
+    if (reseal && memberEntry && memberEntry.id != null) await rewriteLedgerEntries(room, withCaption(memberEntry))
     await appendLedger(room, [], { done: 'all' }) // everything stored so far has been through a completed turn
   } catch { /* the indicator falls back to its timeout */ }
 }
@@ -50,13 +53,26 @@ const OUT_OF_TIME_NOTE = 'I ran out of time on that one and stopped here. Ask ag
 // this gate's answer (no "thinking…" bubble on a message the server will post silently). Two copies, one test holds
 // them equal (agent/addressedVectors.test.mjs). This file is the enforcer; the page is a prediction.
 import { addressesAgent } from './addressed.mjs'
-import { pendingProposals } from './delegatedAuthority.mjs' // a turn that proposed but said nothing names what is waiting
+import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' // a turn that proposed but said nothing names what is waiting
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
 const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's room; larger → the bare frame, the device polls
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
 
 /** "I've suggested X — it's waiting for your approval." for the actions a turn proposed without a word about them. */
+// THE add_event CARDS STILL WAITING (side sweep: agenda-replacement-leaves-original-card-pending, the owner's decision): each turn is
+// told which calendar cards nobody has approved or declined yet, with their ids — the id a revision passes as `replaces` (the earlier
+// turn's reply may not have kept it). After the conversation, so the cached prefix stays. '' when none is waiting.
+const WAITING_MAX = 10
+export function waitingCardsNote(proposals, now = Date.now()) {
+  const w = waitingAddEvents(proposals, now).slice(-WAITING_MAX)
+  if (!w.length) return ''
+  const one = (s, n) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n)
+  const lines = w.map((p) => `- ${JSON.stringify(one(p.action.title, 120))}${p.action.start ? ` (${one(p.action.start, 40)})` : ''} — id ${p.id}`)
+  return '\n\nCALENDAR CARDS STILL WAITING FOR APPROVAL in this room (add_event proposals nobody has approved or declined yet):\n' + lines.join('\n')
+    + '\nTo CHANGE one of these events, call add_event with `replaces` set to its id — its card is withdrawn, so only the new one can be approved. For a genuinely separate event with the same title, pass `separate: true`.'
+}
+
 export function proposalNote(actions) {
   const label = (a) => (a && a.type === 'connection_call' ? `${String(a.method || 'GET').toUpperCase()} ${a.path || ''}`.trim() : String((a && a.type) || 'an action').replace(/_/g, ' '))
   const names = [...new Set((actions || []).map(label))]
@@ -281,6 +297,13 @@ const widgetForAgent = (w) => {
     // names + the rating it actually chose on + who shortlisted what — the parts a follow-up question is about
     return st.places.map((p) => `${(p && p.name) || 'place'}${p && Number.isFinite(p.rating) ? ` ★${p.rating}` : ''}${p && p.chosen ? ' (shortlisted)' : ''}`).join(', ').slice(0, 1200)
   }
+  // a CHART: its figures, not only its labels — a follow-up "make March 40" needs the values it must keep (side sweep:
+  // chart-followup-context-omits-values); a missing point reads "—", never 0 (as the card draws it: a gap)
+  if (st && st.kind === 'chart' && Array.isArray(st.labels) && Array.isArray(st.series)) {
+    const head = `${st.type || ''} chart${st.title ? `: ${st.title}` : ''}${st.unit ? ` (${st.unit})` : ''}`
+    const rows = st.series.map((s) => `${(s && s.name) || 'Series'}: ${st.labels.map((l, j) => `${l} ${s && Array.isArray(s.values) && Number.isFinite(s.values[j]) ? s.values[j] : '—'}`).join(', ')}`)
+    return [head, ...rows].join('\n').slice(0, 2000)
+  }
   return w && typeof w.summary === 'string' ? w.summary.trim() : ''
 }
 
@@ -371,6 +394,12 @@ export async function recentLedgerImage(room, log, { getImageBlob: gib = getImag
   return undefined
 }
 
+// A SEND'S NONCE on its stored entry (round 8, side sweep: room-attachment-receipt-matches-counts): the one the member's app sent
+// (= spaces/public/echoMatch.js SEND_NONCE_RE), else one made here — so EVERY member's entry carries one, and the sender's app never
+// takes another member's same-caption, same-photo entry for its own pending send. Random; names nothing.
+const SEND_NONCE = /^[A-Za-z0-9_-]{8,32}$/
+export const sendNonceOf = (incoming) => (incoming && typeof incoming.cn === 'string' && SEND_NONCE.test(incoming.cn) ? incoming.cn : randomBytes(12).toString('base64url'))
+
 /** One async turn on a persistent Space. Returns { reply, entries } (entries = ledger length after the turn).
  *  Deps are injectable for tests: `respond` (the brain), `now`, `agentName`, `persona`. A blank incoming message (no
  *  text AND no media) or a blank reply is a no-op for that half. If mk isn't set, getLedger returns null / putLedger
@@ -447,6 +476,9 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   const replayKey = cont ? `cont:${cont}` : challengeJti ? `chal:${challengeJti}` : (incoming && incoming.sig ? `sig:${createHash('sha256').update(String(incoming.sig)).digest('base64url').slice(0, 22)}` : null)
   const memberId = replayKey || `async:${now}`
   if (replayKey && log.some((e) => e && e.id === memberId)) return { reply: '', entries: log.length, replayed: true }
+  // The room's other people, as the page's @-picker learns them (messageRender: a member entry's name): their "@Sam Lee" is not
+  // the assistant Sam's mention (side sweep: person-mention-wakes-named-assistant; addressed.mjs withoutPeople).
+  const people = [...new Set(log.filter((e) => e && !e.self && !e.sys && e.kind !== 'sys' && e.name && e.name !== from).map((e) => String(e.name)))]
   // VISITOR LIMITS (docs/visitor-limits.md): a question asked without a user token in a site that limits them is counted
   // HERE — after the room's lease (a busy resend never reaches this) and the replay check, BEFORE the replay claim (a refused
   // question's retry must not find its id taken — 409 replay), before anything is stored and
@@ -455,7 +487,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // to be had, the refusal is the answer and the room is untouched — never a free question.
   if (typeof opts.beforeModel === 'function') {
     const describes = process.env.SPACE_IMAGE_DESCRIBE !== '0' && images.length > 0
-    const answers = agentReplies !== false && (!!cont || !!mcp || mode !== 'ondemand' || addressesAgent(text, agentName, { mentionOnly: true }))
+    const answers = agentReplies !== false && (!!cont || !!mcp || mode !== 'ondemand' || addressesAgent(text, agentName, { mentionOnly: true, people }))
     if (describes || answers) {
       let g = null
       try { g = await opts.beforeModel() } catch { g = null }
@@ -504,7 +536,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   //   inline (storeAttachments never drops one) — the room must not lose a member's file because S3 hiccuped.
   const mkNow = getRoomKey()
   const [storedImages, storedFiles] = await Promise.all([storeAttachments(room, mkNow, images), storeAttachments(room, mkNow, files)])
-  if (!cont) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo, mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
+  if (!cont) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo, mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
   // PUBLISH the member's message NOW — before the brain runs — so the OTHER participants see it on their next poll instead
   // of waiting for the whole turn (the agent's reply can take many seconds). The reply is stored again at the end. Best-
   // effort: if this store fails, the final putLedger below is still the source of truth.
@@ -524,7 +556,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // its turn completes with this write. So the "turn completed" mark rides the same append (no second read-and-rewrite of
   // the room's history at the end), and the model's context (widgetContext: three docs) is never read (2026-11-05, the
   // owner: "Why a simple message turn takes 2s?" — the history was read three times and rewritten twice per message).
-  const quietEarly = !cont && !hasMedia && !mcp && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true })))
+  const quietEarly = !cont && !hasMedia && !mcp && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true, people })))
   let earlyOk = false
   if (cont) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
   else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
@@ -597,7 +629,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // An MCP skill invocation is a DIRECT, typed call to the agent (app.invoke) — always answer it. Otherwise the chime-in
   // gate below can silence a SECOND invoke: once the agent has replied, the room looks like a 2-speaker "group" and the
   // ⚙ chip isn't addressed by name, so it stays silent (broke re-invoke / a second search or re-curate).
-  const addressed = !!cont || !!mcp || addressesAgent(text, agentName, { mentionOnly: mode === 'ondemand' }) // ondemand: an explicit @-mention only — talking ABOUT the assistant is not talking TO it
+  const addressed = !!cont || !!mcp || addressesAgent(text, agentName, { mentionOnly: mode === 'ondemand', people }) // ondemand: an explicit @-mention only — talking ABOUT the assistant is not talking TO it
   let speak = true
   let decidingP = null, decidingSeq = 0 // Auto's "Deciding whether to reply…" status while its gate runs (below)
   let speakers = null   // distinct HUMAN speakers, computed only on the 'auto' path — reported so a wrong room shape is visible
@@ -778,6 +810,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // fresh, and the poll drops a status older than 45 s — so a turn that died without clearing cannot leave a
   // "Working on it…" on anyone's screen (spacePoll.withTurnProgress).
   stepTimer = setInterval(flushPartial, 10_000)
+  let waitingNote = '' // the add_event cards still waiting, with their ids (waitingCardsNote); a store hiccup → no note, never a failed turn
+  try { waitingNote = waitingCardsNote(await pendingProposals(room), Date.now()) } catch { /* a courtesy */ }
   try {
     respondOut = await respond({
       kind: 'reply',
@@ -797,7 +831,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         : (text || (files.length ? `I shared a document (${files.map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
       ...(turnInstructions ? { turnInstructions } : {}), // the app's per-turn instructions — never stored, see brain.buildPrompt
-      context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : ''), // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
+      context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : '') + waitingNote, // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
       guidance: builder ? persona : persona + (offers('search_places') || offers('show_places') || offers('add_place') ? PLACES_GUIDANCE : '') + (offers('show_photo') ? PHOTO_GUIDANCE : '') + FORMAT_GUIDANCE + (pointToHelp ? APP_HELP_GUIDANCE : '') + (bridged ? (offers('cross_to_shared') ? LANE_GUIDANCE : LANE_GUIDANCE_NO_CROSS) : ''),
       images: perceivedImages, // perceived natively (brainTools → image_url / input_image)
       // NOTE: shared FILES (documents) are deliberately NOT sent natively — the model reads them via read_file (see
@@ -834,6 +868,10 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // Tag the reply with any widgets this turn produced (show_places/add_place) → the client renders a live card per
   // widget-bearing message. `artifacts` is populated by the room's tool executor DURING respond() above.
   const hasProduced = Array.isArray(producedFiles) && producedFiles.length
+  // A widget this turn SAVED (an itinerary, a map) is announced only by the reply entry; with no words and no file (Stop before
+  // any text, a dropped stream) the entry was skipped and Views never listed it (side sweep: itinerary-first-save-hidden-after-stop).
+  const hasWidgets = Array.isArray(artifacts) && artifacts.length > 0
+  const widgetWords = hasWidgets ? artifacts.map((w) => (w && w.title) || 'Shared view').join(', ') : ''
   // Dedupe the collected web_search sources by URL + cap (a Sources footer, not a bibliography). Sealed into the entry
   // like any field → both members see the same citations; the client renders favicon chips (via the /api/favicon proxy).
   const srcSeen = new Set(); const srcOut = []
@@ -843,8 +881,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   const turnRecord = (() => { const r = turnUsageRecord({ by: from }); return r && opts.funded ? { ...r, funded: true } : r })()
   if (typeof opts.onUsage === 'function' && turnRecord) { try { await opts.onUsage(turnRecord) } catch { /* the reply still lands */ } }
   if (typeof opts.usageReceipt === 'function' && turnRecord) { try { await opts.usageReceipt(turnRecord) } catch { /* the reply still lands */ } } // the sender's sealed receipt (usageReceipt.mjs)
-  if (reply || hasProduced) {
-    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : ''), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord })
+  if (reply || hasProduced || hasWidgets) {
+    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord })
     // THE TURN CERTIFICATE (docs/turn-certificates.md): inside the enclave only (no stamp signer anywhere else), signed over
     // this reply's text, this build's PCRs, every verified model receipt and every tool call with where it ran. The
     // attestation doc that binds the signing key rides once per room per enclave boot. Best-effort: a failure here costs
@@ -876,7 +914,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // meanwhile (Tomer, 2026-09-25: a write during a turn lost itself or one of the turn's entries). `descChanged` → the
   // member photo entry (sealed caption-less in the early publish) is rewritten IN PLACE by id so its describe-once
   // caption persists — rewriteLedgerEntries keeps every concurrently appended box; a whole-ledger reseal would not.
-  if (descChanged && memberEntry && memberEntry.id != null) { try { await rewriteLedgerEntries(room, (e) => (e && e.id != null && String(e.id) === String(memberEntry.id)) ? memberEntry : null) } catch { /* the caption is a nicety; the reply must still land */ } }
+  if (descChanged && memberEntry && memberEntry.id != null) { try { await rewriteLedgerEntries(room, withCaption(memberEntry)) } catch { /* the caption is a nicety; the reply must still land */ } }
   const fresh = forStore(log.slice(earlyOk ? publishedAt : publishedAt - 1))
   // ★ THE REPLY COUNTS ONLY ONCE IT IS STORED (the independent review, 2026-10-05, finding 1: this result was ignored, so
   // a store that failed here returned the reply as a success — it showed, then vanished on the next poll, and no one else
@@ -899,5 +937,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (stopKey) { try { await putStopSig(room, null) } catch { /* */ } } // clear the cancel marker so a stale one can't affect a later turn
   if (notStored) return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, notStored: true, storeReason: (stored && stored.reason) || 'unknown', ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}) }
   // `usage`: the same record the reply entry carries (a builder measures a turn from send()'s answer — Tomer, 2026-10-10)
-  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}) }
+  // `promptId`: the ledger id of THIS turn's own message (none for a continuation) — a client tells its turn's message from an earlier
+  // one with the same text a late poll brings in (side sweep round 2: sdk-turn-settles-on-earlier-reply). Named again in spaceTransport.mjs.
+  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}), ...(!cont ? { promptId: memberId } : {}) }
 }

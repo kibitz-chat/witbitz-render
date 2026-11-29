@@ -16,6 +16,7 @@
 // when readers are field-saturated do you flip the writer to `appendV3` — old blobs lazy-migrate on their next write.
 
 import { seal, open, isEnvelope } from './envelope.mjs'
+import { editsFor } from './ledgerEdits.mjs' // the entries changed in place since a reader's last poll (side sweep: reaction-refresh-misses-edited-history)
 
 export const LEDGER_V3 = 3
 export const isV3 = (x) => !!x && typeof x === 'object' && x.v === LEDGER_V3 && Array.isArray(x.boxes)
@@ -69,7 +70,7 @@ export async function appendV3(prevRaw, entry, { mk, room = null } = {}) {
 /** SERVER SLICE — CONTENT-BLIND (no mk). Given the RAW stored ledger string, return the v3 wrapper holding only the
  *  boxes AFTER `sinceCount`, plus the total `count`. Returns null when the ledger is NOT v3 (v1/v2 opaque blob ⇒ the
  *  caller must hand back the whole thing; it cannot be sliced without the key). Pure index math — never decrypts. */
-export function sliceRawV3(raw, sinceCount = 0) {
+export function sliceRawV3(raw, sinceCount = 0, { sinceEdit } = {}) {
   let p
   try { p = typeof raw === 'string' ? JSON.parse(raw) : raw } catch { return null }
   if (!isV3(p)) return null
@@ -79,7 +80,10 @@ export function sliceRawV3(raw, sinceCount = 0) {
   // costs no key and no decrypt. It is what lets a peer know a turn ended in SILENCE: the agent writes no
   // entry then, so the boxes are unchanged and `done` advancing is the only observable event.
   const done = Number.isInteger(p.done) ? p.done : undefined
-  return { v: LEDGER_V3, boxes: p.boxes.slice(from), from, count: total, ...(done === undefined ? {} : { done }) }
+  // `edits` (round 8, side sweep: reaction-refresh-misses-edited-history): the entries changed in place since the reader's `sinceEdit`
+  // that it already holds, with their sealed boxes (ledgerEdits.mjs) — only for a reader that sent one; NOT part of the wrapper sent on
+  const edits = editsFor(p.ed, sinceEdit, from, p.boxes)
+  return { v: LEDGER_V3, boxes: p.boxes.slice(from), from, count: total, ...(done === undefined ? {} : { done }), ...(edits ? { edits } : {}) }
 }
 
 /** READER-FIRST decode → the entries array, whatever the stored shape is:

@@ -217,11 +217,12 @@ export async function rewriteSegments (io, header, replace, { tries = 8 } = {}) 
 /** Move the header's ETag after an in-place edit (a CAS bump of `rev`). The poll tag names the header and the tail, so an
  *  edit in an EARLIER segment would otherwise read as "unchanged" — and a peer refreshes reactions only on "changed,
  *  nothing new" (ledgerView.needsTailResync). → true when bumped. */
-export async function touchHeader (io, { tries = 5 } = {}) {
+export async function touchHeader (io, { tries = 5, mutate = null } = {}) {
   for (let i = 0; i < tries; i++) {
     const r = await io.read(io.headerKey)
     const h = parseV4Header(r.body); if (!h) return false
-    if (await io.writeIf(io.headerKey, JSON.stringify({ ...h, rev: (Number(h.rev) || 0) + 1 }), r.etag)) return true
+    const next = typeof mutate === 'function' ? mutate(h) : h // `mutate`: the edit record of what was edited (sessionStore rewriteLedgerEntries), re-applied on each try
+    if (await io.writeIf(io.headerKey, JSON.stringify({ ...next, rev: (Number(h.rev) || 0) + 1 }), r.etag)) return true
   }
   return false
 }
