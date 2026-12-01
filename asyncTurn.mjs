@@ -708,7 +708,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // AND the concurrency guard (we can only ever match our own turn). On abort, the text streamed SO FAR becomes the reply
   // (a truncated-but-real message), exactly like the desktop assistants' Stop. No stopKey ⇒ none of this runs (unchanged).
   const abort = new AbortController()
-  let stopped = false, stopPolledAt = 0, stopPolling = false
+  let stopped = false, stopPolledAt = 0, pendingStopRead = null
   // TURN BUDGET (2026-09-26). One prod turn ran to the Lambda's 150 s kill: the model answered with a tool call, the
   // tool ran, and then nothing — the signal above fires only on the member's Stop, and nothing bounded the turn's wall
   // clock, so a stalled model call ran until Lambda killed the process and the room saw a turn that answered nothing.
@@ -721,12 +721,11 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   const budgetTimer = setTimeout(() => { timedOut = true; console.log(`⏱️ TURN-BUDGET exceeded after ${budgetMs}ms — model call aborted, finalizing with what streamed`); try { abort.abort() } catch { /* */ } }, budgetMs)
   const STOP_POLL_MS = 700
   const pollStop = () => {
-    if (!stopKey || stopped || stopPolling) return
-    stopPolling = true
-    getStopSig(room)
-      .then((s) => { if (s && s.key === stopKey && (s.at || 0) >= now) { stopped = true; try { abort.abort() } catch { /* */ } } }) // match OUR nonce + written after this turn began (a prior turn's leftover can't match a fresh random key anyway)
+    if (!stopKey || stopped || pendingStopRead) return
+    pendingStopRead = getStopSig(room)
+      .then((s) => { if (!timedOut && s && s.key === stopKey && (s.at || 0) >= now) { stopped = true; try { abort.abort() } catch { /* */ } } }) // match OUR nonce + written after this turn began (a prior turn's leftover can't match a fresh random key anyway)
       .catch(() => {})
-      .finally(() => { stopPolling = false })
+      .finally(() => { pendingStopRead = null })
   }
   const partialMs = Number(process.env.SPACE_PARTIAL_MS) // `|| 700` would make 0 unusable — 0 is a legitimate "flush every delta"
   // 350ms, matching the client's POLL_STREAM: the reveal can only ever be as fresh as the last flush, and a 700ms
@@ -837,6 +836,12 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
       // NOTE: shared FILES (documents) are deliberately NOT sent natively — the model reads them via read_file (see
       // FILE_GUIDANCE). They're still stored in the ledger entry above so read_file can reach them now and later.
     })
+    // A final model frame can arrive while a stop check is reading the room.
+    // Settle that check within the turn budget before choosing what to store.
+    if (pendingStopRead && !abort.signal.aborted) {
+      const aborted = new Promise(resolve => abort.signal.addEventListener('abort', resolve, { once: true }))
+      await Promise.race([pendingStopRead, aborted])
+    }
   } catch (e) { if (!stopped && !timedOut) throw e } // a genuine model error still fails the turn; a STOP- or BUDGET-abort falls through to the streamed text below
   finally { if (stopTimer) clearInterval(stopTimer); clearTimeout(budgetTimer); clearInterval(stepTimer) }
   // On STOP, the text streamed SO FAR is the reply — NOT respond()'s return. brainTools swallows the abort to null and
