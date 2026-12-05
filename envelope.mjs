@@ -14,6 +14,7 @@
 // treats it as "no prior memory") on wrong key / tamper / malformed. mk is already high-entropy random, so the room
 // wrap derives via HKDF (cheap), NOT a 210k-iter PBKDF2 (that stays for any passphrase path).
 import { webcrypto as crypto } from 'node:crypto'
+import { isHybridBox, openHybrid, sealHybrid, hasMlkem, pqWriteOn, withMlkem } from '../spaces/public/pqBox.js' // the hybrid (P-256 + ML-KEM-768) box, ONE implementation shared with e2ee.js
 import { getRoomKey, getOlderKeys } from './roomKey.mjs' // a room re-keyed in place: its earlier keys, for what was sealed before (open/openBytes)
 
 const enc = new TextEncoder()
@@ -182,20 +183,23 @@ export function isBinHeader(h) {
 // is shared with contributors. Wire-compatible with witz/public/e2ee.js (same ECDH-P256 + HKDF("sealedbox") + AES-GCM).
 const EC = { name: 'ECDH', namedCurve: 'P-256' }
 async function boxKey(priv, pubJwk) {
+  if (priv && !priv.kty && priv.ec) priv = priv.ec // { ec, mlkd } — the hybrid form of a private key (pqBox.js)
   const privKey = priv && priv.kty ? await crypto.subtle.importKey('jwk', priv, EC, false, ['deriveBits']) : priv
-  const pub = await crypto.subtle.importKey('jwk', pubJwk, EC, false, [])
+  const pub = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y }, EC, false, [])
   const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, privKey, 256)
   const ikm = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey'])
   return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode('sealedbox') }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 /** Generate a recipient (organizer) keypair → { publicJwk, privateJwk }. Publish publicJwk; wrap privateJwk to mk. */
-export async function genRecipientKey() {
+export async function genRecipientKey({ pq = pqWriteOn() } = {}) {
   const kp = await crypto.subtle.generateKey(EC, true, ['deriveBits'])
-  return { publicJwk: await crypto.subtle.exportKey('jwk', kp.publicKey), privateJwk: await crypto.subtle.exportKey('jwk', kp.privateKey) }
+  const pair = { publicJwk: await crypto.subtle.exportKey('jwk', kp.publicKey), privateJwk: await crypto.subtle.exportKey('jwk', kp.privateKey) }
+  return pq ? withMlkem(pair) : pair
 }
 /** Seal a string to a recipient PUBLIC key (jwk) → an anonymous sealed box. Encrypt-only. */
 export async function sealTo(plaintext, recipientPublicJwk) {
   if (!recipientPublicJwk) throw new Error('sealTo needs the recipient public key')
+  if (pqWriteOn() && hasMlkem(recipientPublicJwk)) return sealHybrid(plaintext, recipientPublicJwk) // Step B only
   const eph = await crypto.subtle.generateKey(EC, true, ['deriveBits'])
   const key = await boxKey(eph.privateKey, recipientPublicJwk)
   const iv = crypto.getRandomValues(new Uint8Array(12))
@@ -206,6 +210,7 @@ export async function sealTo(plaintext, recipientPublicJwk) {
 /** Open a sealed box with the recipient PRIVATE key (jwk) → plaintext string, or null (fail-closed). */
 export async function openBox(box, recipientPrivateJwk) {
   if (!isBox(box) || !recipientPrivateJwk) return null
+  if (isHybridBox(box)) return openHybrid(box, recipientPrivateJwk)
   try {
     const key = await boxKey(recipientPrivateJwk, { kty: 'EC', crv: 'P-256', x: box.epk.x, y: box.epk.y })
     const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ub64(box.iv) }, key, ub64(box.ct)))
@@ -216,6 +221,7 @@ export async function openBox(box, recipientPrivateJwk) {
 }
 /** True if a stored value is a v1 sealed box (public-key). */
 export function isBox(o) {
+  if (isHybridBox(o)) return true // the hybrid box (pqBox.js)
   return !!(o && typeof o === 'object' && o.v === VERSION && o.alg === 'box' && o.epk && typeof o.epk.x === 'string' && typeof o.iv === 'string' && typeof o.ct === 'string')
 }
 
@@ -265,7 +271,7 @@ export async function nestAppend(oldBlob, contributorBox, ownerPublicJwk) {
 /** Mint a collection keypair → { publicJwk (publish), wrapped (store; the private jwk sealed to mk) }. */
 export async function sealRecipientKey(mk) {
   if (!mk) throw new Error('sealRecipientKey needs mk')
-  const { publicJwk, privateJwk } = await genRecipientKey()
+  const { publicJwk, privateJwk } = await genRecipientKey({ pq: false }) // classical: a collection row is sized for classical boxes (e2ee.js says why)
   const wrapped = await seal(JSON.stringify(privateJwk), { mk })
   return { publicJwk, wrapped }
 }

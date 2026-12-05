@@ -3,6 +3,7 @@
 // the room key (mk) the agent received over E2EE — the operator sees ciphertext only. FAIL-SAFE: no mk ⇒ nothing is
 // written or read (in-session memory only) — strictly better than the old plaintext-always default, and the safe
 // behavior for clients that don't deliver a key. FAIL-SOFT: any S3 error → start/leave clean; never crash the call.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { logRoom } from './logRoom.mjs' // a log names a room by a hash, never the id (the log privacy audit)
 import { s3ClientOptions } from './adapters.mjs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
@@ -11,8 +12,8 @@ import { createHash, randomUUID } from 'node:crypto' // the local store's ETag e
 import { seal, open, isEnvelope } from './envelope.mjs'
 import { getRoomKey, setRoomKey, hasAnyKey } from './roomKey.mjs'
 import { isV3, sealEntry, openEntry, readLedgerEntries, ledgerAad } from './spaceLedgerV3.mjs'
-import { parseV4Header, readAllSegments, tailTag, tagFromTail, writeGeneration, appendOnce, closeGeneration, rewriteSegments, touchHeader } from './ledgerSegments.mjs' // v4: the ledger in segments (docs/ledger-segments.md)
-import { recordEdits } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
+import { parseV4Header, readAllSegments, readSegmentsFrom, tailTag, tagFromTail, writeGeneration, appendOnce, closeGeneration, rewriteSegments, touchHeader } from './ledgerSegments.mjs' // v4: the ledger in segments (docs/ledger-segments.md)
+import { recordEdits, editsFor } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
 import { notifForEntry } from './notif.mjs' // Phase-4: seal the newest entry's preview under NK for content-free-but-rich push
 
 const BUCKET = process.env.MEMORY_BUCKET || ''
@@ -48,11 +49,15 @@ const s3api = async () => {
 const localPath = (key) => join(LOCAL_DIR, key.replace(/\//g, '__'))
 
 /** Is memory persistence configured (S3, a local dir, or a remote store)? The KEY gates the read/write (hasMemoryKey). */
-export const memoryEnabled = () => !!BUCKET || !!LOCAL_DIR || !!REMOTE
+const sealedRooms = new AsyncLocalStorage()
+export const withSealedRoomStorage = (store, work) => sealedRooms.run(store, work)
+export const memoryEnabled = () => !!BUCKET || !!LOCAL_DIR || !!REMOTE || !!sealedRooms.getStore()
 
 // ── The one place object I/O happens. Every caller above seals (or deliberately doesn't) and then goes through here,
 // so a new backend is one branch rather than eight. Both throw on failure; callers already catch and fail soft.
 async function writeObjectRaw(key, body) {
+  const sealed = sealedRooms.getStore()
+  if (sealed) return sealed.replace(key, body)
   if (REMOTE) {
     const r = await fetch(`${REMOTE}/put`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key, body }),
@@ -98,7 +103,7 @@ const sidecarMeta = (key, body) => {
 }
 async function writeObject(key, body) {
   const ok = await writeObjectRaw(key, body)
-  if (DEBUG_META && typeof key === 'string' && !key.endsWith('.meta.json')) {
+  if (!sealedRooms.getStore() && DEBUG_META && typeof key === 'string' && !key.endsWith('.meta.json')) {
     try { await writeObjectRaw(key + '.meta.json', JSON.stringify(sidecarMeta(key, body))) } catch { /* debug sidecar is best-effort */ }
   }
   return ok
@@ -119,6 +124,12 @@ async function remoteRead(key) {
 
 /** → the stored string. Throws when absent, matching what S3 and readFile already do; callers treat that as null. */
 async function readObject(key) {
+  const sealed = sealedRooms.getStore()
+  if (sealed) {
+    const { body } = await sealed.get(key)
+    if (body === null) throw new Error('absent')
+    return body
+  }
   if (REMOTE) {
     const r = await remoteRead(key)
     if (!r.ok) throw new Error(`remote get ${r.status}`)
@@ -167,6 +178,8 @@ async function remoteGetV(key) {
   return { body, etag }
 }
 async function readObjectV(key) {
+  const sealed = sealedRooms.getStore()
+  if (sealed) return sealed.get(key)
   try {
     if (REMOTE) return remoteGetV(key)
     if (LOCAL_DIR) { const body = await readObject(key); return { body, etag: sha(body) } }
@@ -198,6 +211,8 @@ async function remotePutIf(key, body, etag) {
 }
 /** → true (written) | false (someone else wrote first; re-read and try again). Throws on a real I/O failure. */
 async function writeObjectIf(key, body, etag) {
+  const sealed = sealedRooms.getStore()
+  if (sealed) return sealed.put(key, body, etag)
   if (REMOTE) return remotePutIf(key, body, etag)
   if (LOCAL_DIR) {
     return withKeyLock(key, async () => {
@@ -223,7 +238,7 @@ const PERSISTENT = process.env.MEMORY_PERSISTENT === '1'
 // entries (O(1) crypto) and NEVER front-trims the STORED ledger (its box indices must stay stable for sinceCount polls).
 // READERS (getLedger, pollSealedView) accept v3 regardless of this flag — so the flip is a writer-only switch.
 const LEDGER_V3_WRITE = process.env.SPACE_LEDGER_V3 === '1'
-export const ledgerV3WriteEnabled = () => LEDGER_V3_WRITE
+export const ledgerV3WriteEnabled = () => LEDGER_V3_WRITE || !!sealedRooms.getStore()
 const NOTIF_KEY_WRITE = process.env.NOTIF_KEY_WRITE === '1' // Phase-4 (docs/spaces-vault-architecture.md §07): store a per-entry NK-sealed preview so the SW composes a rich push without mk. Dormant until set.
 const LEDGER_AAD_WRITE = process.env.LEDGER_AAD === '1' // M4: bind each new box to {room,index} via the GCM AAD (reorder/dup/replay detection). WRITER flag; readers self-adapt per box. Dormant until every reader is field-saturated, then flip.
 const DEBUG_META = process.env.DEBUG_META === '1' // STAGING ONLY (guarded by its OWN bucket, H19): write a content-blind per-room metadata sidecar for debugging — STRUCTURAL facts only, NEVER the mk or any plaintext. Never set on prod.
@@ -328,7 +343,7 @@ export const ledgerKey = (room) => `memory/_ledger/${slug(room)}.json`
 const SEGMENTS_WRITE = process.env.LEDGER_SEGMENTS === '1'
 const segKey = (room, gen, i) => `memory/_lseg_${gen}_${String(i).padStart(6, '0')}/${slug(room)}.json` // ends <room>.json: purge + lifecycle cover it
 async function headEtag(key) {
-  if (REMOTE || LOCAL_DIR) { const r = await readObjectV(key); return r.body == null ? null : r.etag }
+  if (sealedRooms.getStore() || REMOTE || LOCAL_DIR) { const r = await readObjectV(key); return r.body == null ? null : r.etag }
   try { const { client, HeadObjectCommand } = await s3api(); return (await client.send(new HeadObjectCommand({ Bucket: bucketFor(key), Key: key }))).ETag || null }
   catch (e) { if (isAbsentErr(e)) return null; throw e }
 }
@@ -390,7 +405,7 @@ export async function purgeRoom(room) {
 /** Store the chat ledger snapshot, SEALED under the room key. No key / not persistent ⇒ no write (fail-safe). */
 export async function putLedger(room, snapshot, opts = {}) {
   if (!memoryEnabled() || !PERSISTENT) return false
-  if (LEDGER_V3_WRITE) return await putLedgerV3(room, snapshot, opts)
+  if (ledgerV3WriteEnabled()) return await putLedgerV3(room, snapshot, opts)
   try {
     const body = await encodeMemory(snapshot) // generic: seals JSON.stringify(snapshot) under the room key
     if (body == null) return false // no room key → never persist
@@ -461,7 +476,7 @@ async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot } = 
       if (box == null) return false
       boxes.push(box)
     }
-    const body = SEGMENTS_WRITE // a REBUILD: a whole new generation, then the header (the old one is never referenced again)
+    const body = SEGMENTS_WRITE && !sealedRooms.getStore() // a REBUILD: a whole new generation, then the header (the old one is never referenced again)
       ? JSON.stringify(await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined))
       : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}) })
     // ⛔ A REBUILD REPLACES THE LEDGER ONLY IF NOBODY WROTE SINCE ITS READ (2026-11-07, the implicit-state-machine review): the
@@ -525,7 +540,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
   const mk = getRoomKey()
   if (!mk) return { ok: false, reason: 'no_key' }
   const add = Array.isArray(entries) ? entries.filter((e) => e && typeof e === 'object') : []
-  if (!LEDGER_V3_WRITE) { // legacy whole-body writer: keep its semantics, just serialize the read-modify-write
+  if (!ledgerV3WriteEnabled()) { // legacy whole-body writer: keep its semantics, just serialize the read-modify-write
     return withKeyLock('append:' + ledgerKey(room), async () => {
       // ABSENT starts empty; UNREADABLE refuses. Writing [...nothing, ...add] over a history this key cannot open replaced
       // the whole room with one line — a turn that began before an in-place re-key (agent/roomRekey.mjs) and answered
@@ -589,7 +604,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
     try {
       // With the writer flag on, the room is CONVERTED here: its boxes (old + new) as a fresh generation, then the header
       // CAS'd over the v3 body it was read from — a concurrent v3 append makes it lose and retry, never overwrite.
-      const body = SEGMENTS_WRITE
+      const body = SEGMENTS_WRITE && !sealedRooms.getStore()
         ? JSON.stringify({ ...await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined), ...(prevEd ? { ed: prevEd } : {}) })
         : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}), ...(prevEd ? { ed: prevEd } : {}) })
       wrote = await writeObjectIf(key, body, read.etag)
@@ -739,7 +754,7 @@ export async function readLedgerDefinitive(room, { withSnapshot = false } = {}) 
   let stored
   try { stored = await readObject(ledgerKey(room)); if (stored != null) stored = await assembleLedger(room, stored) } // a missing v4 segment is read_failed below, never empty
   catch (e) {
-    if (isAbsent(e)) return { ok: true, entries: [], ...(withSnapshot ? { snapshot: null } : {}) }
+    if (stored == null && isAbsent(e)) return { ok: true, entries: [], ...(withSnapshot ? { snapshot: null } : {}) }
     // CARRY THE ERROR. The first cut swallowed it and reported a bare 'read_failed', so when the guard fired on
     // every turn there was no way to tell WHICH error shape it had failed to classify. Never discard the evidence
     // that tells you why a fail-closed path is firing.
@@ -753,7 +768,8 @@ export async function readLedgerDefinitive(room, { withSnapshot = false } = {}) 
       ? await readLedgerEntries(stored, { mk: getRoomKey(), room })
       : ledgerEntries(await decodeMemory(stored))
     // Stored bytes exist but did not open ⇒ a decrypt/parse failure, NOT an empty room. Never let this look empty.
-    if (!Array.isArray(entries)) return { ok: false, reason: 'decrypt_failed' }
+    // The display reader skips a box it cannot authenticate. A full-room copy or rewrite must account for every box.
+    if (!Array.isArray(entries) || (isV3(head) && entries.length !== head.boxes.length)) return { ok: false, reason: 'decrypt_failed' }
     return { ok: true, entries, ...(withSnapshot ? { snapshot: stored } : {}) }
   } catch (e) { return { ok: false, reason: 'decrypt_failed' } }
 }
@@ -794,8 +810,8 @@ export async function getLedgerRaw(room) {
 export async function getLedgerRawV(room) {
   if (!memoryEnabled() || !PERSISTENT) return { body: null, tag: null }
   try {
-    if (REMOTE || LOCAL_DIR) { const raw = await readObject(ledgerKey(room)); return { body: raw == null ? raw : await assembleLedger(room, raw), tag: null } }
-    const { body, etag } = await readObjectV(ledgerKey(room))
+    if (sealedRooms.getStore() || LOCAL_DIR) { const raw = await readObject(ledgerKey(room)); return { body: raw == null ? raw : await assembleLedger(room, raw), tag: null } }
+    const { body, etag } = await readObjectV(ledgerKey(room)) // S3, or the enclave's parent (REMOTE: its tags change on every write too — remoteGetV)
     if (body == null) return { body, tag: null }
     const v4 = parseV4Header(body)
     if (!v4) return { body, tag: etag }
@@ -806,10 +822,41 @@ export async function getLedgerRawV(room) {
   }
 }
 
+/** For a POLL: the ledger from what the reader needs on, WITH its tag → { body, tag }. A v4 ledger is read only from the segment
+ *  holding `from` (or the oldest entry edited since the reader's `sinceEdit` that it holds, so the poll can carry it), and the body
+ *  says where its boxes start (`base`, read by sliceRawV3); anything else is getLedgerRawV's. Same tag as getLedgerRawV. */
+export async function getLedgerRawFromV(room, from = 0, sinceEdit) {
+  if (!memoryEnabled() || !PERSISTENT) return { body: null, tag: null }
+  if (!(Number.isInteger(from) && from > 0) || sealedRooms.getStore() || LOCAL_DIR) return getLedgerRawV(room)
+  try {
+    const { body, etag } = await readObjectV(ledgerKey(room))
+    if (body == null) return { body, tag: null }
+    const v4 = parseV4Header(body)
+    if (!v4) return { body, tag: etag }
+    const held = (editsFor(v4.ed, sinceEdit, from, []) || {}).at || [] // edited entries the reader holds: the poll carries their boxes
+    const lowest = Math.min(from, ...held)
+    const part = await readSegmentsFrom(ledgerIo(room), v4, lowest)
+    return { body: JSON.stringify({ v: 3, ...(part.base ? { base: part.base } : {}), boxes: part.boxes, ...(part.done !== undefined ? { done: part.done } : {}), ...(v4.ed ? { ed: v4.ed } : {}) }), tag: part.tail ? tagFromTail(etag, part.tail) : tagFromTail(etag, null) }
+  } catch {
+    return { body: null, tag: null }
+  }
+}
+
 /** The ledger's S3 ETag from a HEAD — no body read. null when the store has no cheap tag (remote / local) or the object
  *  is absent; the poll then falls back to reading the body. The ETag changes on every write, so equal tags = same bytes. */
 export async function getLedgerTag(room) {
-  if (!memoryEnabled() || !PERSISTENT || REMOTE || LOCAL_DIR) return null
+  if (!memoryEnabled() || !PERSISTENT || sealedRooms.getStore() || LOCAL_DIR) return null
+  // THE ENCLAVE TOO (2026-12-04, docs/TODO.md — the checkmark item): its parent store tags every object (remoteGetV), so a confidential
+  // poll that changed nothing reads the header and the tail — it used to read every segment and hash them (86–123 store calls a poll
+  // in a big room, measured in production). A v3 (unsegmented) ledger is read whole for its tag, as before.
+  if (REMOTE) {
+    try {
+      const r = await readObjectV(ledgerKey(room))
+      if (r.body == null || !r.etag) return null
+      const v4 = parseV4Header(r.body)
+      return v4 ? await tailTag(ledgerIo(room), r.etag, v4) : r.etag
+    } catch { return null }
+  }
   try {
     const { client, HeadObjectCommand } = await s3api()
     const key = ledgerKey(room)
@@ -832,6 +879,7 @@ export async function getLedgerTag(room) {
 const ENCLAVE_STORE_BUCKET = process.env.ENCLAVE_STORE_BUCKET || ''
 const enclaveStoreKey = (key) => String(key).slice(0, 300).replace(/[^A-Za-z0-9._-]/g, '_') // mirror parent-front's sanitiser EXACTLY
 export async function getEnclaveLedgerRaw(room) {
+  if (sealedRooms.getStore()) return null
   // §TEMP-ENCLAVE: a tmp- enclave room's sealed ledger lives in the no-backup TEMP_BUCKET (parent-front routed it there,
   // not the durable enclave store) — read from the right bucket. The flattened key is identical either way.
   const b = isTempRoom(room) ? TEMP_BUCKET : ENCLAVE_STORE_BUCKET

@@ -56,6 +56,7 @@ import { addressesAgent } from './addressed.mjs'
 import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' // a turn that proposed but said nothing names what is waiting
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
+import { holdsGoogleHistory } from './googleDataFloor.mjs' // an answer built from Google Calendar data marks the room's history (O15 O16)
 const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's room; larger → the bare frame, the device polls
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
 
@@ -407,7 +408,7 @@ export const sendNonceOf = (incoming) => (incoming && typeof incoming.cn === 'st
 // Every turn runs inside a usage collector (turnUsage.mjs): what its model calls used rides in the AI reply, sealed.
 export function runAsyncTurn(room, incoming, opts = {}) { return runWithTurnUsage(() => runWithTurnEvidence(() => runAsyncTurnInner(room, incoming, opts))) }
 async function runAsyncTurnInner(room, incoming, opts = {}) {
-  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
+  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
   const stream = opts.roomStream ? roomStreamPublisher({ mk: getRoomKey(), gate: opts.roomStream === true ? null : opts.roomStream }) : null // off unless SPACE_STREAM_URL is set; a gated room passes { room, gen } and streams behind a grant
   const from = (incoming && incoming.from) || 'someone'
   let text = String((incoming && incoming.text) || '').trim()
@@ -458,6 +459,10 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // `no_store` stays permissive on purpose: persistence is off, putLedger no-ops, there is nothing to lose.
   if (!read.ok && read.reason !== 'no_store') { const e = new Error('ledger unreadable (' + read.reason + (read.err ? ' · ' + read.err : '') + ') — refusing to write over it'); e.code = 'ledger_unreadable'; throw e }
   const log = read.ok ? read.entries : []
+  // GOOGLE USER DATA IN THIS TURN (sync sweep 2026-12-04 O15 O16; googleDataFloor.mjs): a Google connection offered now, an earlier
+  // answer built from one in this room's history, or one in the shared room a lane reads — the brain keeps the turn under the floor,
+  // and the answer is marked so the next turn knows.
+  const gdata = !!(googleData || sharedGoogleData || holdsGoogleHistory(log))
   // v3 decouples what we STORE from what the MODEL sees: the STORED ledger is FULL + append-only (never front-trimmed —
   // its box indices must stay stable for sinceCount polls), while the model still gets only the last-MAX_ENTRIES window
   // (cost / context bound). For v2 both are the same trimmed array, so `forStore` is behaviour-neutral off the flag.
@@ -617,7 +622,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // it out: `silentReason` is a STABLE CODE to branch on, `reason` is prose to show a person (the house style
   // elsewhere here — `error` is the code, `reason` is the sentence), and the facts the decision was made on ride
   // along. Never the message text: a diagnostic must not become a second copy of the content. agent/silentReason.test.mjs
-  const quiet = (b, code, reason, facts = {}) => ({ reply: '', entries: b.length, silent: true, silentReason: code, reason, ...facts })
+  const quiet = (b, code, reason, facts = {}) => ({ reply: '', entries: b.length, silent: true, silentReason: code, reason, ...(memberEntry ? { memberStored: earlyOk } : {}), ...facts })
   if (agentReplies === false && cont) return { reply: '', entries: log.length } // a muted assistant never continues — nothing of anyone's was written
   if (agentReplies === false) { if (descP) await descP; const b = forStore(log); if (!(quietEarly && earlyOk && !descChanged)) await resolved(room, memberEntry, descChanged); return quiet(b, 'agent_muted', 'This room is an observing venue — its assistant never replies here. That is how the room was created, not a failure.') }
   // RESPONSE MODE — the room's setting (spaceService resolves it: the stored mode, else the turn's, else the app's default —
@@ -829,6 +834,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         ? `The app has invoked your "${mcp.name}" MCP skill (a typed tool call over the bridge, NOT a chat message) with arguments: ${JSON.stringify(mcp.args)}. Handle it NOW using your tools, then reply with one short line.`
         : (text || (files.length ? `I shared a document (${files.map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
+      ...(gdata ? { googleData: true } : {}), // O15 O16: spaceService.turnBrain keeps this turn under the Google data floor
       ...(turnInstructions ? { turnInstructions } : {}), // the app's per-turn instructions — never stored, see brain.buildPrompt
       context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : '') + waitingNote, // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
       guidance: builder ? persona : persona + (offers('search_places') || offers('show_places') || offers('add_place') ? PLACES_GUIDANCE : '') + (offers('show_photo') ? PHOTO_GUIDANCE : '') + FORMAT_GUIDANCE + (pointToHelp ? APP_HELP_GUIDANCE : '') + (bridged ? (offers('cross_to_shared') ? LANE_GUIDANCE : LANE_GUIDANCE_NO_CROSS) : ''),
@@ -887,7 +893,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (typeof opts.onUsage === 'function' && turnRecord) { try { await opts.onUsage(turnRecord) } catch { /* the reply still lands */ } }
   if (typeof opts.usageReceipt === 'function' && turnRecord) { try { await opts.usageReceipt(turnRecord) } catch { /* the reply still lands */ } } // the sender's sealed receipt (usageReceipt.mjs)
   if (reply || hasProduced || hasWidgets) {
-    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord })
+    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined })
     // THE TURN CERTIFICATE (docs/turn-certificates.md): inside the enclave only (no stamp signer anywhere else), signed over
     // this reply's text, this build's PCRs, every verified model receipt and every tool call with where it ran. The
     // attestation doc that binds the signing key rides once per room per enclave boot. Best-effort: a failure here costs
@@ -937,12 +943,15 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // duplicate it on screen. This also covers the failure path: a stream that died after emitting deltas leaves text
   // the reader can see with no entry coming, and that has to disappear too.
   stepEnded = true; clearInterval(stepTimer); try { await partialInFlight } catch { /* */ } // no progress write may land after the clear
+  // the cancel marker is cleared WITH the live bubble (2026-12-03, the checkmark item: one store round trip less per turn) — both after
+  // the reply is stored, neither depends on the other
+  const stopCleared = stopKey ? putStopSig(room, null).catch(() => {}) : null // clear the cancel marker so a stale one can't affect a later turn
   try { await putPartial(room, null, ++partialSeq) } catch { /* */ }
   if (stream) { stream.publish({ k: 'entries', ...(opts.noFrameTail ? {} : await frameTail(room)) }); stream.publish({ k: 'end' }); await stream.flush() } // the finished reply, then "no reply in progress"
-  if (stopKey) { try { await putStopSig(room, null) } catch { /* */ } } // clear the cancel marker so a stale one can't affect a later turn
+  if (stopCleared) await stopCleared
   if (notStored) return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, notStored: true, storeReason: (stored && stored.reason) || 'unknown', ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}) }
   // `usage`: the same record the reply entry carries (a builder measures a turn from send()'s answer — Tomer, 2026-10-10)
   // `promptId`: the ledger id of THIS turn's own message (none for a continuation) — a client tells its turn's message from an earlier
   // one with the same text a late poll brings in (side sweep round 2: sdk-turn-settles-on-earlier-reply). Named again in spaceTransport.mjs.
-  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}), ...(!cont ? { promptId: memberId } : {}) }
+  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}), ...(!cont ? { promptId: memberId, memberStored: earlyOk || (stored?.ok === true && fresh.some(e => e.id === memberId)) } : {}) }
 }

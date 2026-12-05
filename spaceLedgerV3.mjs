@@ -74,16 +74,20 @@ export function sliceRawV3(raw, sinceCount = 0, { sinceEdit } = {}) {
   let p
   try { p = typeof raw === 'string' ? JSON.parse(raw) : raw } catch { return null }
   if (!isV3(p)) return null
-    const total = p.boxes.length
+  // `base` (2026-12-04): a PART of the ledger read from its segments (sessionStore.getLedgerRawFromV) — boxes[0] is the box at
+  // absolute index `base`. Absent on a whole ledger. A reader behind the part cannot be answered from it (null → read it whole).
+  const base = Number.isInteger(p.base) && p.base > 0 ? p.base : 0
+  const total = base + p.boxes.length
   const from = Number.isInteger(sinceCount) && sinceCount > 0 ? Math.min(sinceCount, total) : 0
+  if (from < base) return null
   // `done` — how many entries have been through a COMPLETED turn. Plaintext on the wrapper, so carrying it
   // costs no key and no decrypt. It is what lets a peer know a turn ended in SILENCE: the agent writes no
   // entry then, so the boxes are unchanged and `done` advancing is the only observable event.
   const done = Number.isInteger(p.done) ? p.done : undefined
   // `edits` (round 8, side sweep: reaction-refresh-misses-edited-history): the entries changed in place since the reader's `sinceEdit`
   // that it already holds, with their sealed boxes (ledgerEdits.mjs) — only for a reader that sent one; NOT part of the wrapper sent on
-  const edits = editsFor(p.ed, sinceEdit, from, p.boxes)
-  return { v: LEDGER_V3, boxes: p.boxes.slice(from), from, count: total, ...(done === undefined ? {} : { done }), ...(edits ? { edits } : {}) }
+  const edits = editsFor(p.ed, sinceEdit, from, base ? (i) => p.boxes[i - base] : p.boxes)
+  return { v: LEDGER_V3, boxes: p.boxes.slice(from - base), from, count: total, ...(done === undefined ? {} : { done }), ...(edits ? { edits } : {}) }
 }
 
 /** READER-FIRST decode → the entries array, whatever the stored shape is:

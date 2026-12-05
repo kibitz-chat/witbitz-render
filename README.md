@@ -29,15 +29,15 @@ code, published to be **read**.
 
 | File | Lines | What it does |
 |---|---:|---|
-| [`envelope.mjs`](./envelope.mjs) | 278 | The seal/open primitive: a fresh content key per write, wrapped for the room under `HKDF(mk)` (AES-256-GCM); `sealTo`/`openBox` for a single recipient's public key. **There is no operator or admin recipient.** |
+| [`envelope.mjs`](./envelope.mjs) | 284 | The seal/open primitive: a fresh content key per write, wrapped for the room under `HKDF(mk)` (AES-256-GCM); `sealTo`/`openBox` for a single recipient's public key. **There is no operator or admin recipient.** |
 | [`roomKey.mjs`](./roomKey.mjs) | 64 | Where `mk` lives while a request runs — per-request memory, cleared after it. |
-| [`spaceLedgerV3.mjs`](./spaceLedgerV3.mjs) | 115 | The ledger format: each entry is its own sealed box; every new box is bound to its room and position (the AES-GCM AAD), so it cannot be moved, duplicated or replayed undetected. |
-| [`asyncTurn.mjs`](./asyncTurn.mjs) | 948 | One AI turn: open the ledger with `mk`, add the incoming message, decide whether the assistant should reply, ask the model, append the reply, drop `mk`. |
-| [`spacePoll.mjs`](./spacePoll.mjs) | 202 | Reads. Content-blind (`pollsealed`): sealed boxes after the reader's position, no `mk`. Or opened (`poll`): the reader sends `mk` for the new entries. An unchanged read touches neither. |
-| [`sessionStore.mjs`](./sessionStore.mjs) | 1,135 | Storage: the ledger and the room's sealed side documents. No `mk`, no write. Appends are compare-and-set, so concurrent writers never lose each other's entries. |
-| [`ledgerSegments.mjs`](./ledgerSegments.mjs) | 228 | The ledger stored in segments, so an append rewrites one small object, not the history. Layout only — never a key or a byte of plaintext. |
+| [`spaceLedgerV3.mjs`](./spaceLedgerV3.mjs) | 119 | The ledger format: each entry is its own sealed box; every new box is bound to its room and position (the AES-GCM AAD), so it cannot be moved, duplicated or replayed undetected. |
+| [`asyncTurn.mjs`](./asyncTurn.mjs) | 957 | One AI turn: open the ledger with `mk`, add the incoming message, decide whether the assistant should reply, ask the model, append the reply, drop `mk`. |
+| [`spacePoll.mjs`](./spacePoll.mjs) | 214 | Reads. Content-blind (`pollsealed`): sealed boxes after the reader's position, no `mk`. Or opened (`poll`): the reader sends `mk` for the new entries. An unchanged read touches neither. |
+| [`sessionStore.mjs`](./sessionStore.mjs) | 1,183 | Storage: the ledger and the room's sealed side documents. No `mk`, no write. Appends are compare-and-set, so concurrent writers never lose each other's entries. |
+| [`ledgerSegments.mjs`](./ledgerSegments.mjs) | 266 | The ledger stored in segments, so an append rewrites one small object, not the history. Layout only — never a key or a byte of plaintext. |
 
-**1,607 lines** for the seal / turn / read core; **2,970** with storage.
+**1,638 lines** for the seal / turn / read core; **3,087** with storage.
 
 ## The standard tier
 

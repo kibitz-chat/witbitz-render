@@ -53,15 +53,21 @@ function parseSeg (body, i) {
  *  and THROWS — a reader must never present a hole as a shorter room. */
 export async function readAllSegments (io, header) {
   const known = Math.max(1, header.segs)
-  const reads = await Promise.all(Array.from({ length: known }, (_, i) => io.read(io.segKey(header.gen, i))))
+  // + the first forward probe (the header's count is a hint), asked WITH the known ones (2026-12-03, docs/TODO.md — the checkmark item:
+  //   asked after them, it was one more store round trip in every read of a ledger, three per turn). It is almost always absent; a
+  //   segment appended between the reads is seen by the next read — every write is a compare-and-set, so nothing rides on it.
+  const reads = await Promise.all(Array.from({ length: known + 1 }, (_, i) => io.read(io.segKey(header.gen, i))))
   const segs = []
   for (let i = 0; i < known; i++) {
     if (reads[i].body == null) { if (i === 0 && header.segs === 0) break; throw new Error(`segment ${i} of ${header.segs} is missing`) }
     segs.push({ i, etag: reads[i].etag, seg: parseSeg(reads[i].body, i) })
   }
-  for (let i = segs.length; ; i++) { // the header's count is a hint: probe forward
-    const r = await io.read(io.segKey(header.gen, i)); if (r.body == null) break
-    segs.push({ i, etag: r.etag, seg: parseSeg(r.body, i) })
+  if (segs.length === known && reads[known].body != null) { // the probe found one: probe on from there, one at a time, as before
+    segs.push({ i: known, etag: reads[known].etag, seg: parseSeg(reads[known].body, known) })
+    for (let i = known + 1; ; i++) {
+      const r = await io.read(io.segKey(header.gen, i)); if (r.body == null) break
+      segs.push({ i, etag: r.etag, seg: parseSeg(r.body, i) })
+    }
   }
   const boxes = []
   for (const s of segs) { if (s.seg.from !== boxes.length) throw new Error(`segment ${s.i} starts at ${s.seg.from}, expected ${boxes.length}`); boxes.push(...s.seg.boxes) }
@@ -69,14 +75,46 @@ export async function readAllSegments (io, header) {
   return { boxes, done: tail && Number.isInteger(tail.seg.done) ? tail.seg.done : undefined, tail }
 }
 
+/** The boxes from index `lowest` on, reading only the segments that can hold them → { boxes, base, done, tail } where boxes[0]
+ *  is the box at absolute index `base` (≤ lowest). A segment holds at most SEG_BOXES boxes, so segment j starts at or before
+ *  SEG_BOXES·j: segment floor(lowest / SEG_BOXES) starts at or before `lowest`, and that one to the tail are read together (2026-12-04,
+ *  docs/TODO.md — the checkmark item: production's confidential polls read a big room's whole history, 86–123 store calls, to answer
+ *  a reader who already held all but the newest few). Anything unexpected → the whole ledger, as readAllSegments reads it. */
+export async function readSegmentsFrom (io, header, lowest) {
+  const known = Math.max(1, header.segs)
+  const first = Number.isInteger(lowest) && lowest > 0 ? Math.min(Math.floor(lowest / SEG_BOXES), known - 1) : 0
+  const whole = async () => ({ ...await readAllSegments(io, header), base: 0 })
+  if (first === 0) return whole()
+  const reads = await Promise.all(Array.from({ length: known - first + 1 }, (_, k) => io.read(io.segKey(header.gen, first + k))))
+  const segs = []
+  for (let i = first; i < known; i++) {
+    const r = reads[i - first]
+    if (r.body == null) throw new Error(`segment ${i} of ${header.segs} is missing`)
+    segs.push({ i, etag: r.etag, seg: parseSeg(r.body, i) })
+  }
+  if (reads[known - first].body != null) { // the forward probe found one: on from there, one at a time (readAllSegments)
+    segs.push({ i: known, etag: reads[known - first].etag, seg: parseSeg(reads[known - first].body, known) })
+    for (let i = known + 1; ; i++) {
+      const r = await io.read(io.segKey(header.gen, i)); if (r.body == null) break
+      segs.push({ i, etag: r.etag, seg: parseSeg(r.body, i) })
+    }
+  }
+  const base = segs[0].seg.from
+  if (!(base <= lowest)) return whole() // a segment longer than SEG_BOXES somewhere below: read it all
+  const boxes = []
+  for (const s of segs) { if (s.seg.from !== base + boxes.length) throw new Error(`segment ${s.i} starts at ${s.seg.from}, expected ${base + boxes.length}`); boxes.push(...s.seg.boxes) }
+  const tail = segs[segs.length - 1]
+  return { boxes, base, done: Number.isInteger(tail.seg.done) ? tail.seg.done : undefined, tail }
+}
+
 /** The tail alone (no history read) → { i, etag, seg } | null for an empty generation. */
 export async function readTail (io, header) {
   let i = Math.max(0, header.segs - 1)
-  let r = await io.read(io.segKey(header.gen, i))
+  let [r, next] = await Promise.all([io.read(io.segKey(header.gen, i)), io.read(io.segKey(header.gen, i + 1))]) // + the forward probe, together (readAllSegments)
   if (r.body == null) { if (i === 0) return null; throw new Error(`segment ${i} of ${header.segs} is missing`) }
   let cur = { i, etag: r.etag, seg: parseSeg(r.body, i) }
   for (;;) {
-    r = await io.read(io.segKey(header.gen, cur.i + 1)); if (r.body == null) return cur
+    r = next || await io.read(io.segKey(header.gen, cur.i + 1)); next = null; if (r.body == null) return cur
     cur = { i: cur.i + 1, etag: r.etag, seg: parseSeg(r.body, cur.i + 1) }
   }
 }
@@ -84,9 +122,9 @@ export async function readTail (io, header) {
 /** The poll's change tag: the header's ETag + the tail's index and ETag (an append changes only the tail). */
 export async function tailTag (io, headerEtag, header) {
   let i = Math.max(0, header.segs - 1)
-  let t = await io.head(io.segKey(header.gen, i))
+  let [t, ahead] = await Promise.all([io.head(io.segKey(header.gen, i)), io.head(io.segKey(header.gen, i + 1))]) // + the forward probe, together (readAllSegments)
   if (t == null) return i === 0 ? `${headerEtag}.0.empty` : null
-  for (;;) { const n = await io.head(io.segKey(header.gen, i + 1)); if (n == null) break; i++; t = n }
+  for (;;) { const n = ahead !== undefined ? ahead : await io.head(io.segKey(header.gen, i + 1)); ahead = undefined; if (n == null) break; i++; t = n }
   return `${headerEtag}.${i}.${t}`
 }
 export const tagFromTail = (headerEtag, tail) => (tail ? `${headerEtag}.${tail.i}.${tail.etag}` : `${headerEtag}.0.empty`)

@@ -13,7 +13,7 @@
 // idle polling breaks idle-≈-$0 (async-rooms-cost.md) and the OS throttles it anyway.
 import { webcrypto as crypto } from 'crypto'
 import { setRoomKey } from './roomKey.mjs'
-import { getLedgerRawV, getLedgerTag, getLedger, getPartialRaw, getDeviceCallRaw, getNotifRaw } from './sessionStore.mjs'
+import { getLedgerRawV, getLedgerRawFromV, getLedgerTag, getLedger, getPartialRaw, getDeviceCallRaw, getNotifRaw } from './sessionStore.mjs'
 
 /** The in-progress reply and the turn's progress, both sealed and passed through verbatim. `partial` carries TEXT only —
  *  a client that predates the progress line reads exactly what it always did — and `partialStatus` rides beside it,
@@ -46,14 +46,18 @@ export async function etagOf(sealed) {
 // cheap tag (the enclave's parent, a local dir) answer null and keep sha256(body), byte-for-byte as before.
 export const tagEtag = (tag) => 'o' + String(tag).replace(/[^A-Za-z0-9-]/g, '')
 // The ledger readers a poll uses. A caller that injects only `getRaw` (the asleep relay, older tests) gets no tag.
+// `getRawFrom` (2026-12-04): the sealed poll's read of only what the reader needs (sessionStore.getLedgerRawFromV); an injected reader
+// has none — it reads whole, as before.
 function ledgerReaders(deps) {
-  if (deps.getRawV || deps.getTag) return { getRawV: deps.getRawV || getLedgerRawV, getTag: deps.getTag || (async () => null) }
-  if (deps.getRaw) return { getRawV: async (room) => ({ body: await deps.getRaw(room), tag: null }), getTag: async () => null }
-  return { getRawV: getLedgerRawV, getTag: getLedgerTag }
+  if (deps.getRawV || deps.getTag) return { getRawV: deps.getRawV || getLedgerRawV, getTag: deps.getTag || (async () => null), getRawFrom: deps.getRawFrom || null }
+  if (deps.getRaw) return { getRawV: async (room) => ({ body: await deps.getRaw(room), tag: null }), getTag: async () => null, getRawFrom: null }
+  return { getRawV: getLedgerRawV, getTag: getLedgerTag, getRawFrom: getLedgerRawFromV }
 }
-/** → { unchanged: etag } when the tag alone proves `sinceEtag` current, else { sealed, etag } (sealed null = no ledger). */
-async function readLedgerForPoll(room, sinceEtag, deps) {
-  const { getRawV, getTag } = ledgerReaders(deps)
+/** → { unchanged: etag } when the tag alone proves `sinceEtag` current, else { sealed, etag } (sealed null = no ledger).
+ *  `part` { from, sinceEdit }: the caller slices from `from` — the body may be only that part of the ledger (sliceRawV3 reads `base`). */
+async function readLedgerForPoll(room, sinceEtag, deps, part = null) {
+  const { getRawV: whole, getTag, getRawFrom } = ledgerReaders(deps)
+  const getRawV = part && getRawFrom ? (r) => getRawFrom(r, part.from, part.sinceEdit) : whole
   if (sinceEtag && sinceEtag[0] === 'o') {
     const tag = await getTag(room).catch(() => null)
     if (tag && tagEtag(tag) === sinceEtag) return { unchanged: sinceEtag }
@@ -92,8 +96,10 @@ export async function pollSpaceView({ room, mk, sinceEtag, sinceCount = 0 } = {}
   // The in-progress reply rides this path too. `poll` is the DEFAULT loop (pollsealed is still behind ?localopen), so
   // shipping progressive replies only on the content-blind path would have shipped them to nobody. Sealed either way:
   // this handler decrypts the ledger, but the partial is passed through untouched and opened by the client.
-  const partial = await getPartial(room).catch(() => null)
-  const deviceCall = await getDeviceCall(room).catch(() => null) // a parked client-tool call (e.g. calendar) for the device to run — passed through sealed, opened by the client
+  const [partial, deviceCall] = await Promise.all([
+    getPartial(room).catch(() => null),
+    getDeviceCall(room).catch(() => null),
+  ])
   const withPartial = (o) => { const p = withTurnProgress(o, partial); return deviceCall ? { ...p, deviceCall: deviceCall.box, deviceCallSeq: deviceCall.seq } : p }
   const read = await readLedgerForPoll(room, sinceEtag, deps) // ciphertext, no key — only to tag it; NEVER sent to the client
   if (read.unchanged) return withPartial({ status: 200, etag: read.unchanged, changed: false, entries: [] }) // no read, no decrypt, mk unused
@@ -143,22 +149,28 @@ export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit } 
   // The IN-PROGRESS reply rides EVERY response, including the unchanged one. While a reply is still being written the
   // ledger does not move, so gating the partial behind `changed` would mean it never arrived — the whole point is to
   // deliver text before the entry exists. Sealed: passed through verbatim, opened by the client.
-  const partial = await getPartial(room).catch(() => null)
-  const deviceCall = await getDeviceCall(room).catch(() => null) // a parked client-tool call (e.g. calendar) for the device to run — passed through sealed, opened by the client
-  // Phase-4: the newest entry's NK-sealed preview, passed through verbatim (content-blind) — the Service Worker opens it
-  // with the mirrored NK to compose a push WITHOUT mk. Rides every response (null until the writer stores one).
-  const notif = await getNotif(room).catch(() => null)
+  const [partial, deviceCall, notif] = await Promise.all([
+    getPartial(room).catch(() => null),
+    getDeviceCall(room).catch(() => null),
+    getNotif(room).catch(() => null),
+  ])
   const withPartial = (o) => { let p = withTurnProgress(o, partial); if (deviceCall) p = { ...p, deviceCall: deviceCall.box, deviceCallSeq: deviceCall.seq }; if (notif) p = { ...p, notif: JSON.stringify(notif) }; return p }
-  const read = await readLedgerForPoll(room, sinceEtag, deps)
+  const read = await readLedgerForPoll(room, sinceEtag, deps, { from: sinceCount, sinceEdit })
   if (read.unchanged) return withPartial({ status: 200, etag: read.unchanged, changed: false }) // the tag alone answered: nothing read
-  const sealed = read.sealed
+  let sealed = read.sealed
   if (sealed == null) return withPartial({ status: 200, changed: false }) // a fresh, message-less room is EMPTY, not 404 (same reasoning as pollSpaceView)
-  const etag = read.etag
+  let etag = read.etag
   if (sinceEtag && sinceEtag === etag) return withPartial({ status: 200, etag, changed: false })
   // v3 per-entry ledger → hand back only boxes[sinceCount:] + the total count (a pure index slice, still content-blind:
   // no key touched). v1/v2 are one opaque blob (sliceRawV3 → null) → return the whole thing, exactly as before. So this
   // is a no-op on today's data and only kicks in once the writer emits v3 (reader-first — clients must accept a slice first).
-  const sliced = sliceRawV3(sealed, sinceCount, { sinceEdit })
+  let sliced = sliceRawV3(sealed, sinceCount, { sinceEdit })
+  if (!sliced && /"base":/.test(sealed.slice(0, 40))) { // a part that cannot answer this reader (it should always can — be safe): the whole ledger
+    const again = await readLedgerForPoll(room, undefined, deps)
+    if (again.sealed == null) return withPartial({ status: 200, changed: false })
+    sealed = again.sealed; etag = again.etag
+    sliced = sliceRawV3(sealed, sinceCount, { sinceEdit })
+  }
   // `edits` (round 8, additive): which entries the reader holds were changed in place since its `sinceEdit`, with their sealed boxes —
   // so a reaction removed on a message far back reaches every open reader (agent/ledgerEdits.mjs). Only to a reader that sent one.
   const { edits, ...slice } = sliced || {}
