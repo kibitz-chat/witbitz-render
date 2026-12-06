@@ -57,6 +57,7 @@ import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' //
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
 import { holdsGoogleHistory } from './googleDataFloor.mjs' // an answer built from Google Calendar data marks the room's history (O15 O16)
+import { setTurnPrivacyFloor, markTurnGoogleData } from './tenantLlmContext.mjs' // the turn's floor for its helper calls (sync sweep 2026-12-06)
 const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's room; larger → the bare frame, the device polls
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
 
@@ -408,7 +409,7 @@ export const sendNonceOf = (incoming) => (incoming && typeof incoming.cn === 'st
 // Every turn runs inside a usage collector (turnUsage.mjs): what its model calls used rides in the AI reply, sealed.
 export function runAsyncTurn(room, incoming, opts = {}) { return runWithTurnUsage(() => runWithTurnEvidence(() => runAsyncTurnInner(room, incoming, opts))) }
 async function runAsyncTurnInner(room, incoming, opts = {}) {
-  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
+  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false, zdr = false, sharedZdr = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
   const stream = opts.roomStream ? roomStreamPublisher({ mk: getRoomKey(), gate: opts.roomStream === true ? null : opts.roomStream }) : null // off unless SPACE_STREAM_URL is set; a gated room passes { room, gen } and streams behind a grant
   const from = (incoming && incoming.from) || 'someone'
   let text = String((incoming && incoming.text) || '').trim()
@@ -463,6 +464,11 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // answer built from one in this room's history, or one in the shared room a lane reads — the brain keeps the turn under the floor,
   // and the answer is marked so the next turn knows.
   const gdata = !!(googleData || sharedGoogleData || holdsGoogleHistory(log))
+  // …and EVERY model call of the turn under that floor, not only its answer (sync sweep 2026-12-06): the reply decision, the summaries and
+  // the captions too — for a room that requires zero retention (`zdr`), Google Calendar data, or a lane reading a shared room that
+  // requires it (`sharedZdr`). The helpers' calls take it from the turn (providers/router.mjs sideRoute).
+  if (gdata || zdr || sharedZdr) setTurnPrivacyFloor('zdr')
+  if (gdata) markTurnGoogleData() // a draft this turn proposes carries the mark across (delegatedAuthority proposeCallTool)
   // v3 decouples what we STORE from what the MODEL sees: the STORED ledger is FULL + append-only (never front-trimmed —
   // its box indices must stay stable for sinceCount polls), while the model still gets only the last-MAX_ENTRIES window
   // (cost / context bound). For v2 both are the same trimmed array, so `forStore` is behaviour-neutral off the flag.
@@ -835,6 +841,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         : (text || (files.length ? `I shared a document (${files.map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
       ...(gdata ? { googleData: true } : {}), // O15 O16: spaceService.turnBrain keeps this turn under the Google data floor
+      ...(sharedZdr ? { sharedZdr: true } : {}), // sync sweep 2026-12-06: a lane reading a shared room that requires zero retention answers under that floor too
       ...(turnInstructions ? { turnInstructions } : {}), // the app's per-turn instructions — never stored, see brain.buildPrompt
       context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : '') + waitingNote, // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
       guidance: builder ? persona : persona + (offers('search_places') || offers('show_places') || offers('add_place') ? PLACES_GUIDANCE : '') + (offers('show_photo') ? PHOTO_GUIDANCE : '') + FORMAT_GUIDANCE + (pointToHelp ? APP_HELP_GUIDANCE : '') + (bridged ? (offers('cross_to_shared') ? LANE_GUIDANCE : LANE_GUIDANCE_NO_CROSS) : ''),
