@@ -464,10 +464,14 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // answer built from one in this room's history, or one in the shared room a lane reads — the brain keeps the turn under the floor,
   // and the answer is marked so the next turn knows.
   const gdata = !!(googleData || sharedGoogleData || holdsGoogleHistory(log))
+  // …and a shared room's zero-retention rule rides its COPIES (sync sweep 2026-12-06 P1): a lane's history that holds a message copied from a room
+  // that requires zero retention (`zdr`, mirrorLoop.js / the SDK mirror) — or an answer built from one — keeps this turn under that floor,
+  // even when the turn does not read the shared room itself (no key on it, the shared read failed, a lane with no bridge)
+  const zdrShared = !!(sharedZdr || (Array.isArray(log) && log.some((e) => e && e.zdr === true)))
   // …and EVERY model call of the turn under that floor, not only its answer (sync sweep 2026-12-06): the reply decision, the summaries and
   // the captions too — for a room that requires zero retention (`zdr`), Google Calendar data, or a lane reading a shared room that
   // requires it (`sharedZdr`). The helpers' calls take it from the turn (providers/router.mjs sideRoute).
-  if (gdata || zdr || sharedZdr) setTurnPrivacyFloor('zdr')
+  if (gdata || zdr || zdrShared) setTurnPrivacyFloor('zdr')
   if (gdata) markTurnGoogleData() // a draft this turn proposes carries the mark across (delegatedAuthority proposeCallTool)
   // v3 decouples what we STORE from what the MODEL sees: the STORED ledger is FULL + append-only (never front-trimmed —
   // its box indices must stay stable for sinceCount polls), while the model still gets only the last-MAX_ENTRIES window
@@ -841,7 +845,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         : (text || (files.length ? `I shared a document (${files.map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
       ...(gdata ? { googleData: true } : {}), // O15 O16: spaceService.turnBrain keeps this turn under the Google data floor
-      ...(sharedZdr ? { sharedZdr: true } : {}), // sync sweep 2026-12-06: a lane reading a shared room that requires zero retention answers under that floor too
+      ...(zdrShared ? { sharedZdr: true } : {}), // sync sweep 2026-12-06: a lane reading a shared room that requires zero retention answers under that floor too
       ...(turnInstructions ? { turnInstructions } : {}), // the app's per-turn instructions — never stored, see brain.buildPrompt
       context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : '') + waitingNote, // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
       guidance: builder ? persona : persona + (offers('search_places') || offers('show_places') || offers('add_place') ? PLACES_GUIDANCE : '') + (offers('show_photo') ? PHOTO_GUIDANCE : '') + FORMAT_GUIDANCE + (pointToHelp ? APP_HELP_GUIDANCE : '') + (bridged ? (offers('cross_to_shared') ? LANE_GUIDANCE : LANE_GUIDANCE_NO_CROSS) : ''),
@@ -900,7 +904,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (typeof opts.onUsage === 'function' && turnRecord) { try { await opts.onUsage(turnRecord) } catch { /* the reply still lands */ } }
   if (typeof opts.usageReceipt === 'function' && turnRecord) { try { await opts.usageReceipt(turnRecord) } catch { /* the reply still lands */ } } // the sender's sealed receipt (usageReceipt.mjs)
   if (reply || hasProduced || hasWidgets) {
-    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined })
+    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined, zdr: zdrShared ? true : undefined })
     // THE TURN CERTIFICATE (docs/turn-certificates.md): inside the enclave only (no stamp signer anywhere else), signed over
     // this reply's text, this build's PCRs, every verified model receipt and every tool call with where it ran. The
     // attestation doc that binds the signing key rides once per room per enclave boot. Best-effort: a failure here costs
