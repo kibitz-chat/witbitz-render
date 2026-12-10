@@ -316,7 +316,7 @@ const widgetForAgent = (w) => {
 // getDoc, so trimming/compacting the conversation can never drop a widget the room still holds. The itinerary is a
 // singleton and the thing most often discussed, so it is pinned in even past the last-few window — a room with four
 // maps must not cost the agent the plan. Exported + dependency-injected (getDoc) so the invariant is unit-testable.
-export async function widgetContext(room, log, { getDoc: gd = getDoc, sharedRoom = null } = {}) {
+export async function widgetContext(room, log, { getDoc: gd = getDoc, sharedRoom = null, onZdr = null } = {}) {
   let widgetCtx = ''
   try {
     const names = []
@@ -349,6 +349,9 @@ export async function widgetContext(room, log, { getDoc: gd = getDoc, sharedRoom
     // An earlier copy without a source is refreshed by the next mirror pass.
     const text = (sharedRoom && sv?.state?.source === sharedRoom ? String(sv.state.text || '') : '').trim()
     if (text) widgetCtx += `\n[the shared room's views] ${text.slice(0, 12000)}`
+    // the shared room requires zero retention (the device's mark, mirrorLoop.js / the SDK mirror): its views go only under that floor —
+    // the itinerary and the map are its words too (sync sweep 2026-12-06 P1, still open 12-09)
+    if (text && sv.state.zdr === true && typeof onZdr === 'function') onZdr()
   } catch { /* missing/unopenable must never break a turn */ }
   // Fold the shared location (if any) into context so "find dinner near me" resolves to the shared town.
   try {
@@ -420,6 +423,11 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // and its result was said in the room. It adds NO member message, always answers, and runs once per card (`cont:<id>`, claimed
   // below). spaceService admits it only for a card ranProposal finds (approved + ran, recently) — never as text from anyone.
   const cont = incoming && typeof incoming.cont === 'string' && incoming.cont ? String(incoming.cont).slice(0, 120) : null
+  // A CROSSED MESSAGE ANSWERED (the owner, 2026-12-08): a message a private lane posted into this Space (`cross:<id>`, already in the
+  // history) is answered by a turn the approving device asks for — spaceService admits it (answerableCrossing) and puts its text and
+  // its author here. Like a continuation it adds NO member message and runs once (`ans:<id>`); unlike one, the reply mode decides.
+  const answer = !cont && incoming && typeof incoming.answer === 'string' && incoming.answer ? String(incoming.answer).slice(0, 120) : null
+  const noEntry = !!(cont || answer) // the turn's message is already in the history (an answer) or there is none (a continuation)
   // App→agent MCP CALL (parsed + whitelisted in spaceHandler): a declared skill the embedded app invoked over the bridge,
   // NOT a chat message. Stored as a `kind:'mcp'` ledger entry the MODEL sees + acts on this turn (renderLedger surfaces
   // it; request below directs it), but the chat UI + embed events never render it. Sealed + exportable like any entry.
@@ -467,7 +475,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // …and a shared room's zero-retention rule rides its COPIES (sync sweep 2026-12-06 P1): a lane's history that holds a message copied from a room
   // that requires zero retention (`zdr`, mirrorLoop.js / the SDK mirror) — or an answer built from one — keeps this turn under that floor,
   // even when the turn does not read the shared room itself (no key on it, the shared read failed, a lane with no bridge)
-  const zdrShared = !!(sharedZdr || (Array.isArray(log) && log.some((e) => e && e.zdr === true)))
+  let zdrShared = !!(sharedZdr || (Array.isArray(log) && log.some((e) => e && e.zdr === true))) // let: the shared room's views can require it too (widgetContext below)
   // …and EVERY model call of the turn under that floor, not only its answer (sync sweep 2026-12-06): the reply decision, the summaries and
   // the captions too — for a room that requires zero retention (`zdr`), Google Calendar data, or a lane reading a shared room that
   // requires it (`sharedZdr`). The helpers' calls take it from the turn (providers/router.mjs sideRoute).
@@ -478,7 +486,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // (cost / context bound). For v2 both are the same trimmed array, so `forStore` is behaviour-neutral off the flag.
   const forStore = (l) => (ledgerV3WriteEnabled() ? l : (l.length > MAX_ENTRIES ? l.slice(-MAX_ENTRIES) : l))
   const forModel = (l) => (l.length > MAX_ENTRIES ? l.slice(-MAX_ENTRIES) : l)
-  if (!text && !hasMedia && !cont) return { reply: '', entries: log.length }
+  if (!text && !hasMedia && !cont) return { reply: '', entries: log.length } // (an answer carries its crossing's text)
 
   // SINGLE-USE challenge (anti-replay): the turn op verified the challenge is authentic + fresh; here we enforce it's
   // used ONCE. The accepted entry is stamped `id: 'chal:<jti>'`, so a replay of the same (challenge, turn, signature)
@@ -488,7 +496,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // deduped against the sealed ledger — not only when requireChallenge is on. Two genuinely-different messages differ in
   // ts/id → different sig → different key, so this never merges distinct turns. Open/unsigned turns keep async:<now>
   // (no identity to dedup on, and open mode admits any mk-holder anyway).
-  const replayKey = cont ? `cont:${cont}` : challengeJti ? `chal:${challengeJti}` : (incoming && incoming.sig ? `sig:${createHash('sha256').update(String(incoming.sig)).digest('base64url').slice(0, 22)}` : null)
+  const replayKey = cont ? `cont:${cont}` : answer ? `ans:${answer}` : challengeJti ? `chal:${challengeJti}` : (incoming && incoming.sig ? `sig:${createHash('sha256').update(String(incoming.sig)).digest('base64url').slice(0, 22)}` : null)
   const memberId = replayKey || `async:${now}`
   if (replayKey && log.some((e) => e && e.id === memberId)) return { reply: '', entries: log.length, replayed: true }
   // The room's other people, as the page's @-picker learns them (messageRender: a member entry's name): their "@Sam Lee" is not
@@ -551,7 +559,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   //   inline (storeAttachments never drops one) — the room must not lose a member's file because S3 hiccuped.
   const mkNow = getRoomKey()
   const [storedImages, storedFiles] = await Promise.all([storeAttachments(room, mkNow, images), storeAttachments(room, mkNow, files)])
-  if (!cont) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo, mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
+  if (!noEntry) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo, mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
   // PUBLISH the member's message NOW — before the brain runs — so the OTHER participants see it on their next poll instead
   // of waiting for the whole turn (the agent's reply can take many seconds). The reply is stored again at the end. Best-
   // effort: if this store fails, the final putLedger below is still the source of truth.
@@ -565,22 +573,22 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // far; the final write below appends only what came after it.
   // FRANKED (franking.mjs): what the server saw arrive — room, id, time, the text's hash, who (their verified email, @username, the key
   // that signed) — sealed for Witbitz alone, inside the entry. A report of this message is then provable to us, and to nobody else.
-  if (!cont) log[log.length - 1] = await frankEntry(room, log[log.length - 1], { email: incoming && incoming.verified ? incoming.vemail : undefined, user: incoming && incoming.verified ? incoming.user : undefined, spk: incoming && incoming.vspk, verified: !!(incoming && incoming.verified) })
-  const memberEntry = cont ? null : log[log.length - 1] // a continuation adds no member message
+  if (!noEntry) log[log.length - 1] = await frankEntry(room, log[log.length - 1], { email: incoming && incoming.verified ? incoming.vemail : undefined, user: incoming && incoming.verified ? incoming.user : undefined, spk: incoming && incoming.vspk, verified: !!(incoming && incoming.verified) })
+  const memberEntry = noEntry ? null : log[log.length - 1] // a continuation or an answer adds no member message
   // A message CERTAIN to stay quiet — the assistant muted, or On demand with no @-mention — and with nothing to describe:
   // its turn completes with this write. So the "turn completed" mark rides the same append (no second read-and-rewrite of
   // the room's history at the end), and the model's context (widgetContext: three docs) is never read (2026-11-05, the
   // owner: "Why a simple message turn takes 2s?" — the history was read three times and rewritten twice per message).
-  const quietEarly = !cont && !hasMedia && !mcp && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true, people })))
+  const quietEarly = !noEntry && !hasMedia && !mcp && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true, people })))
   let earlyOk = false
-  if (cont) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
+  if (noEntry) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
   else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
   const publishedAt = log.length
   // ★ THE MESSAGE RIDES THE FRAME (2026-10-20, the owner: "The problem is mainly in the room I am watching. Why isn't it
   //   immediate?"): the frame said only "poll", and a confidential room's poll waited in the enclave's queue (~5 s). Now it
   //   carries the newest entry, still sealed with the room key, and its count — a device that holds count-1 draws it at
   //   once (l1-worker.js frameTails) and still polls behind it. Too large, or no ledger: the bare frame, as before.
-  if (stream && earlyOk && !cont) stream.publish({ k: 'entries', ...(opts.noFrameTail ? {} : await frameTail(room)) }) // the member's message is in the ledger — everyone viewing draws it (or polls it once)
+  if (stream && earlyOk && !noEntry) stream.publish({ k: 'entries', ...(opts.noFrameTail ? {} : await frameTail(room)) }) // the member's message is in the ledger — everyone viewing draws it (or polls it once)
   // MIGRATE OLDER ENTRIES' inline attachments out of the ledger, a bounded amount per turn, in parallel with the reply
   // (S3 puts against an LLM wait — free latency). Only entries with an `id` are rewritable in place (rewriteLedgerEntries
   // finds them by id in the CURRENT stored ledger, so a box appended meanwhile by someone else is kept). Awaited before
@@ -614,7 +622,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // to change them. Sourced from the FULL log + fresh getDoc (see widgetContext), so it is independent of the compacted
   // conversation window above: trimming/compacting chat never drops a widget the room still holds, and the itinerary is
   // pinned in even past the last-few window. Guarded (key is live here); no widget → empty string.
-  const widgetCtx = quietEarly ? '' : await widgetContext(room, log, { sharedRoom: opts.sharedRoom }) // a quiet message runs no model: nothing to fold in
+  const widgetCtx = quietEarly ? '' : await widgetContext(room, log, { sharedRoom: opts.sharedRoom, onZdr: () => { if (!zdrShared) { zdrShared = true; setTurnPrivacyFloor('zdr') } } }) // a quiet message runs no model: nothing to fold in
   // SMART CHIME-IN: in a GROUP (2+ distinct human speakers), if the message isn't directly aimed at the agent (no name /
   // @-mention), a DEDICATED cheap gate decides whether it should reply — biased hard to silence, and ISOLATED from the
   // "be helpful" reply framing that otherwise drags it into answering people talking to each other. SILENT → post nothing
@@ -633,7 +641,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // elsewhere here — `error` is the code, `reason` is the sentence), and the facts the decision was made on ride
   // along. Never the message text: a diagnostic must not become a second copy of the content. agent/silentReason.test.mjs
   const quiet = (b, code, reason, facts = {}) => ({ reply: '', entries: b.length, silent: true, silentReason: code, reason, ...(memberEntry ? { memberStored: earlyOk } : {}), ...facts })
-  if (agentReplies === false && cont) return { reply: '', entries: log.length } // a muted assistant never continues — nothing of anyone's was written
+  if (agentReplies === false && noEntry) return { reply: '', entries: log.length } // a muted assistant never continues — nothing of anyone's was written
   if (agentReplies === false) { if (descP) await descP; const b = forStore(log); if (!(quietEarly && earlyOk && !descChanged)) await resolved(room, memberEntry, descChanged); return quiet(b, 'agent_muted', 'This room is an observing venue — its assistant never replies here. That is how the room was created, not a failure.') }
   // RESPONSE MODE — the room's setting (spaceService resolves it: the stored mode, else the turn's, else the app's default —
   // roomSettings.js roomDefaultReplyMode; 'auto' here only when the room stores it, a turn asks for it, or a caller passes none).
@@ -964,5 +972,5 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // `usage`: the same record the reply entry carries (a builder measures a turn from send()'s answer — Tomer, 2026-10-10)
   // `promptId`: the ledger id of THIS turn's own message (none for a continuation) — a client tells its turn's message from an earlier
   // one with the same text a late poll brings in (side sweep round 2: sdk-turn-settles-on-earlier-reply). Named again in spaceTransport.mjs.
-  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}), ...(!cont ? { promptId: memberId, memberStored: earlyOk || (stored?.ok === true && fresh.some(e => e.id === memberId)) } : {}) }
+  return { reply, entries: bounded.length, stopped, timedOut, proposed: proposedThisTurn, ...(turnRecord ? { usage: turnRecord } : {}), ...(sentPrompt ? { prompt: sentPrompt } : {}), ...(answer ? { promptId: answer } : !cont ? { promptId: memberId, memberStored: earlyOk || (stored?.ok === true && fresh.some(e => e.id === memberId)) } : {}) }
 }

@@ -49,6 +49,21 @@ function parseSeg (body, i) {
   return s
 }
 
+// AT MOST io.limit SEGMENT READS AT ONCE (2026-12-09). In the enclave every read is a connection through the host's store bridge
+// (infra/enclave/app/main.go serveStore dials the parent per connection), and a turn read a long room's whole history at once: the
+// probe's confidential Space, 90 segments, opened 91 connections per turn — and failed 39 of 144 turns on 12-08 ("ledger unreadable
+// (read_failed · TypeError: fetch failed)"), rising with the room's length while the standard tier, reading S3 directly, failed none.
+// `limit` absent or 0: all at once, as before (the Lambda's S3). Results in key order.
+export async function readMany (io, keys) {
+  const limit = Number.isInteger(io.limit) && io.limit > 0 ? io.limit : 0
+  if (!limit || keys.length <= limit) return Promise.all(keys.map((k) => io.read(k)))
+  const out = new Array(keys.length)
+  let next = 0
+  const worker = async () => { while (next < keys.length) { const i = next++; out[i] = await io.read(keys[i]) } }
+  await Promise.all(Array.from({ length: limit }, worker))
+  return out
+}
+
 /** Every box, in order → { boxes, done, tail: { i, etag, seg } }. A segment missing BELOW the last one is a broken ledger
  *  and THROWS — a reader must never present a hole as a shorter room. */
 export async function readAllSegments (io, header) {
@@ -56,7 +71,7 @@ export async function readAllSegments (io, header) {
   // + the first forward probe (the header's count is a hint), asked WITH the known ones (2026-12-03, docs/TODO.md — the checkmark item:
   //   asked after them, it was one more store round trip in every read of a ledger, three per turn). It is almost always absent; a
   //   segment appended between the reads is seen by the next read — every write is a compare-and-set, so nothing rides on it.
-  const reads = await Promise.all(Array.from({ length: known + 1 }, (_, i) => io.read(io.segKey(header.gen, i))))
+  const reads = await readMany(io, Array.from({ length: known + 1 }, (_, i) => io.segKey(header.gen, i)))
   const segs = []
   for (let i = 0; i < known; i++) {
     if (reads[i].body == null) { if (i === 0 && header.segs === 0) break; throw new Error(`segment ${i} of ${header.segs} is missing`) }
@@ -85,7 +100,7 @@ export async function readSegmentsFrom (io, header, lowest) {
   const first = Number.isInteger(lowest) && lowest > 0 ? Math.min(Math.floor(lowest / SEG_BOXES), known - 1) : 0
   const whole = async () => ({ ...await readAllSegments(io, header), base: 0 })
   if (first === 0) return whole()
-  const reads = await Promise.all(Array.from({ length: known - first + 1 }, (_, k) => io.read(io.segKey(header.gen, first + k))))
+  const reads = await readMany(io, Array.from({ length: known - first + 1 }, (_, k) => io.segKey(header.gen, first + k)))
   const segs = []
   for (let i = first; i < known; i++) {
     const r = reads[i - first]

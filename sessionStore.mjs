@@ -347,7 +347,11 @@ async function headEtag(key) {
   try { const { client, HeadObjectCommand } = await s3api(); return (await client.send(new HeadObjectCommand({ Bucket: bucketFor(key), Key: key }))).ETag || null }
   catch (e) { if (isAbsentErr(e)) return null; throw e }
 }
-const ledgerIo = (room) => ({ headerKey: ledgerKey(room), segKey: (gen, i) => segKey(room, gen, i), read: readObjectV, writeIf: writeObjectIf, write: writeObject, head: headEtag })
+// THE ENCLAVE READS A FEW SEGMENTS AT A TIME (ledgerSegments.mjs readMany): each is a connection through the host's store bridge.
+// The Lambda (S3 directly) reads them all at once, as before. LEDGER_READ_LIMIT overrides (0 = no limit).
+export const REMOTE_SEG_READS = 6
+const segReadLimit = () => { const v = process.env.LEDGER_READ_LIMIT; if (v !== undefined && v !== '' && Number.isInteger(Number(v)) && Number(v) >= 0) return Number(v); return REMOTE ? REMOTE_SEG_READS : 0 }
+const ledgerIo = (room) => ({ headerKey: ledgerKey(room), segKey: (gen, i) => segKey(room, gen, i), read: readObjectV, writeIf: writeObjectIf, write: writeObject, head: headEtag, limit: segReadLimit() })
 /** The stored ledger body as every reader expects it: a v4 header is ASSEMBLED into the v3 shape { v:3, boxes, done };
  *  anything else is returned as stored. Throws when a v4 segment is missing — never a shorter room. */
 async function assembleLedger(room, body) {
