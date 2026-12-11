@@ -53,6 +53,7 @@ const OUT_OF_TIME_NOTE = 'I ran out of time on that one and stopped here. Ask ag
 // this gate's answer (no "thinking…" bubble on a message the server will post silently). Two copies, one test holds
 // them equal (agent/addressedVectors.test.mjs). This file is the enforcer; the page is a prediction.
 import { addressesAgent } from './addressed.mjs'
+import { isVoiceFile, voiceOnly, voiceMark } from './voiceNote.mjs' // voice messages: heard by the people, not by the assistant
 import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' // a turn that proposed but said nothing names what is waiting
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
@@ -223,7 +224,8 @@ export function renderLedger(ledger, limit = CONTEXT_ENTRIES) {
       // output. Detect by explicit kind OR mime, so both agent-produced photos and member-shared images are covered.
       const isPic = (f) => f && (f.kind === 'image' || /^image\//i.test(String(f.mime || '')))
       const pics = has(e.files) ? e.files.filter(isPic) : []
-      const docs = has(e.files) ? e.files.filter((f) => !isPic(f)) : []
+      const voices = has(e.files) ? e.files.filter(isVoiceFile) : [] // a voice message is audio: read_file cannot open it either (voiceNote.mjs)
+      const docs = has(e.files) ? e.files.filter((f) => !isPic(f) && !isVoiceFile(f)) : []
       const picMark = pics.length && `[photo${pics.length > 1 ? 's' : ''} shown: ${pics.map((f) => f.alt || f.name || 'a photo').join('; ')}]`
       const docNames = docs.length && docs.map((f) => `${(f && f.name) || 'file'} (id ${fileId(e.id, e.files.indexOf(f))})`).join(', ') // the id is what read_file resolves by — a name like pasted.md can belong to several files
       // A member photo carries a one-time TEXT description (brain.describeImage, stored on upload) so it stays in
@@ -233,6 +235,7 @@ export function renderLedger(ledger, limit = CONTEXT_ENTRIES) {
         has(e.images) && `[shared ${e.images.length} image${e.images.length > 1 ? 's' : ''}${imgDescs ? ': ' + imgDescs : ''}]`,
         picMark,
         docNames && `[shared file${docs.length > 1 ? 's' : ''}: ${docNames} — call read_file with the id to read ${docs.length > 1 ? 'one' : 'it'}]`,
+        voices.length && voiceMark(voices.length),
       ].filter(Boolean).join(' ')
       // A REPLY IS CONTEXT, a reaction is not. "yes, book it" answering a three-day-old ticket message is unreadable
       // without knowing what it answers, so the quote goes to the model. Reactions are deliberately absent: they live
@@ -579,7 +582,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // its turn completes with this write. So the "turn completed" mark rides the same append (no second read-and-rewrite of
   // the room's history at the end), and the model's context (widgetContext: three docs) is never read (2026-11-05, the
   // owner: "Why a simple message turn takes 2s?" — the history was read three times and rewritten twice per message).
-  const quietEarly = !noEntry && !hasMedia && !mcp && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true, people })))
+  const onlyVoice = !noEntry && !cont && !mcp && voiceOnly(text, images, files) // nothing in it the assistant can take in (voiceNote.mjs)
+  const quietEarly = !noEntry && !mcp && ((!hasMedia && (agentReplies === false || (mode === 'ondemand' && !addressesAgent(text, agentName, { mentionOnly: true, people })))) || onlyVoice)
   let earlyOk = false
   if (noEntry) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
   else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
@@ -658,7 +662,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   let speakers = null   // distinct HUMAN speakers, computed only on the 'auto' path — reported so a wrong room shape is visible
   let speakersFrom = '' // 'roster' | 'ledger' — WHICH rule produced that number; they are debugged in different places
   let quietCode = ''    // which of the two 'did not speak' causes this was
-  if (mode === 'ondemand') { speak = addressed; if (!speak) quietCode = 'not_addressed' }
+  if (onlyVoice) { speak = false; quietCode = 'voice_only' } // a voice message is for the people in the Space — never answered as a "document"
+  else if (mode === 'ondemand') { speak = addressed; if (!speak) quietCode = 'not_addressed' }
   else if (mode !== 'always') { // 'auto' (default)
     // `!isLaneCopy(e)` (it was `source !== 'shared'` until 2026-10-10) — a PRIVATE LANE mirrors the shared room's messages (docs/spaces-private-lane.md), which carry
     // the SHARED participants' names. Counting them made a 1:1 lane look like a "group" (you + the mirrored others), so
@@ -712,7 +717,9 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     const b = forStore(log); if (!(quietEarly && earlyOk && !descChanged)) await resolved(room, memberEntry, descChanged) // marked done with the message already
     // `speakers` is the smoking gun when the count is wrong for the room — someone seeing 2 on a room they know holds
     // one person learns more from that number than from any sentence we could write.
-    const why = quietCode === 'not_addressed'
+    const why = quietCode === 'voice_only'
+      ? 'A voice message is for the people in this Space — the assistant cannot hear audio, so it does not answer one. Write to the assistant to ask it something.'
+      : quietCode === 'not_addressed'
       ? `The assistant replies only when @-mentioned in this room (reply mode “ondemand”) — write ${agentName ? `“@${String(agentName).replace(/\s+/g, '')}”` : '“@ai”'} or “@ai” to get an answer; talking about it does not count.`
       : `${speakers} people have spoken in this room, and this message did not address the assistant, so it stayed out of the conversation (reply mode “auto” — a setting only apps built on the Witbitz SDK choose; the Spaces app offers Always and On demand). Set the reply mode to “always” if it should answer every message, or “on demand” to answer only when @-mentioned.`
     return quiet(b, quietCode, why, { mode, ...(speakers != null ? { speakers } : {}), ...(speakersFrom ? { speakersFrom } : {}) })
@@ -850,7 +857,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         ? `${from} approved the call you proposed, and it has run: its result is the newest tool line in the conversation above. Continue now — use that result to answer what was asked (if the call failed, say so plainly and what can be done). Do not say the call is still waiting for approval.`
         : mcp
         ? `The app has invoked your "${mcp.name}" MCP skill (a typed tool call over the bridge, NOT a chat message) with arguments: ${JSON.stringify(mcp.args)}. Handle it NOW using your tools, then reply with one short line.`
-        : (text || (files.length ? `I shared a document (${files.map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // media-only turn → a nudge so the model engages the file/pixels
+        : (text || (files.some((f) => !isVoiceFile(f)) ? `I shared a document (${files.filter((f) => !isVoiceFile(f)).map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // a voice note is not a document (voiceNote.mjs) // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
       ...(gdata ? { googleData: true } : {}), // O15 O16: spaceService.turnBrain keeps this turn under the Google data floor
       ...(zdrShared ? { sharedZdr: true } : {}), // sync sweep 2026-12-06: a lane reading a shared room that requires zero retention answers under that floor too
