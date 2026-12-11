@@ -53,7 +53,8 @@ const OUT_OF_TIME_NOTE = 'I ran out of time on that one and stopped here. Ask ag
 // this gate's answer (no "thinking…" bubble on a message the server will post silently). Two copies, one test holds
 // them equal (agent/addressedVectors.test.mjs). This file is the enforcer; the page is a prediction.
 import { addressesAgent } from './addressed.mjs'
-import { isVoiceFile, voiceOnly, voiceMark } from './voiceNote.mjs' // voice messages: heard by the people, not by the assistant
+import { currentQuote } from './messageEdit.mjs' // a reply quotes the message as it is now (sync sweep 2026-12-11 #13)
+import { isVoiceFile, voiceOnly, voiceMark, voiceMeta } from './voiceNote.mjs' // voice messages: heard by the people, not by the assistant
 import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' // a turn that proposed but said nothing names what is waiting
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
@@ -177,7 +178,7 @@ const sanitizeMedia = (arr, max, capB64 = MAX_MEDIA_B64) =>
     .slice(0, max)
     .map((m) =>
       m && typeof m.b64 === 'string' && m.b64 && m.b64.length <= capB64
-        ? prune({ b64: m.b64, mime: typeof m.mime === 'string' ? m.mime.slice(0, 100) : undefined, name: typeof m.name === 'string' ? m.name.slice(0, 120) : undefined })
+        ? prune({ b64: m.b64, mime: typeof m.mime === 'string' ? m.mime.slice(0, 100) : undefined, name: typeof m.name === 'string' ? m.name.slice(0, 120) : undefined, voice: voiceMeta(m.voice) })
         : null,
     )
     .filter(Boolean)
@@ -562,7 +563,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   //   inline (storeAttachments never drops one) — the room must not lose a member's file because S3 hiccuped.
   const mkNow = getRoomKey()
   const [storedImages, storedFiles] = await Promise.all([storeAttachments(room, mkNow, images), storeAttachments(room, mkNow, files)])
-  if (!noEntry) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo, mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
+  if (!noEntry) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo: currentQuote(replyTo, log), mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
   // PUBLISH the member's message NOW — before the brain runs — so the OTHER participants see it on their next poll instead
   // of waiting for the whole turn (the agent's reply can take many seconds). The reply is stored again at the end. Best-
   // effort: if this store fails, the final putLedger below is still the source of truth.
