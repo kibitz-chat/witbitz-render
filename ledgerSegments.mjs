@@ -249,8 +249,8 @@ export async function appendOnce (io, header, headerEtag, add, { seal, done, exp
 }
 
 /** Rewrite boxes in place, segment by segment (CAS per segment). `replace(box, index)` → a new box, or null to keep it.
- *  → the number of boxes rewritten. */
-export async function rewriteSegments (io, header, replace, { tries = 8 } = {}) {
+ *  → the number of boxes rewritten. `report` (an object): `incomplete` is set when a segment kept conflicting and was left as it was. */
+export async function rewriteSegments (io, header, replace, { tries = 8, report = null } = {}) {
   let n = 0
   for (let i = 0; ; i++) {
     let done = false
@@ -263,7 +263,10 @@ export async function rewriteSegments (io, header, replace, { tries = 8 } = {}) 
       if (!k) { done = true; break }
       if (await io.writeIf(io.segKey(header.gen, i), JSON.stringify({ ...seg, boxes }), r.etag)) { n += k; done = true }
     }
-    if (!done) return n
+    // ⛔ A SEGMENT THAT KEPT CONFLICTING (sync sweep 2026-12-12 #8): the earlier segments are saved, this one is not — the count of what was
+    //   saved is positive, and a caller that reads a positive count as "done" reports a change whose later boxes (the replies that quote a
+    //   deleted or edited message) were never rewritten. `report.incomplete` says so.
+    if (!done) { if (report) report.incomplete = true; return n }
   }
 }
 

@@ -61,6 +61,32 @@ import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rid
 import { holdsGoogleHistory } from './googleDataFloor.mjs' // an answer built from Google Calendar data marks the room's history (O15 O16)
 import { setTurnPrivacyFloor, markTurnGoogleData } from './tenantLlmContext.mjs' // the turn's floor for its helper calls (sync sweep 2026-12-06)
 const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's room; larger → the bare frame, the device polls
+// ⛔ A REPLY QUOTES THE MESSAGE AS IT IS WHEN IT IS STORED (sync sweep 2026-12-12, still open from 12-11): the turn resolved the quote against the
+// ledger it read at its start, so a delete or edit that landed between that read and the append put the withdrawn words back — the withdrawal's own
+// pass could not scrub a reply that was not stored yet. After the append the reply's stored quote is checked against the room as it is now and
+// rewritten in place when it differs: either the withdrawal's pass saw the reply (and scrubbed it) or this check sees the withdrawal.
+// → true when the stored quote is current. The entry is also made current in memory (the reply it rides is built after).
+export async function settleQuote (room, entry, { tries = 3 } = {}) {
+  if (!entry || !entry.replyTo || !entry.replyTo.key) return true
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  for (let t = 0; t < tries; t++) {
+    let cur = null
+    try { cur = await readLedgerDefinitive(room) } catch { cur = null }
+    if (cur && cur.ok) {
+      const mine = cur.entries.find((e) => e && e.id === entry.id && e.ts === entry.ts)
+      if (!mine) { entry.replyTo = currentQuote(entry.replyTo, cur.entries); return true } // not stored yet: made current before it is
+      if (!mine.replyTo) return true
+      const fresh = currentQuote(mine.replyTo, cur.entries)
+      entry.replyTo = fresh
+      if (same(fresh, mine.replyTo)) return true
+      await rewriteLedgerEntries(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === fresh.key ? { ...e, replyTo: fresh } : null)).catch(() => 0)
+      continue // read again: the stored quote must be seen current
+    }
+    await new Promise((r) => setTimeout(r, 50 * (t + 1)))
+  }
+  console.log('  quote not settled after the append:', logRoom(room))
+  return false
+}
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
 
 /** "I've suggested X — it's waiting for your approval." for the actions a turn proposed without a word about them. */
@@ -258,17 +284,23 @@ export function renderLedger(ledger, limit = CONTEXT_ENTRIES) {
 // — the oldest COMPACT_CHUNK entries at a time, once it exceeds COMPACT_HIGH — so the prompt PREFIX stays byte-stable
 // across turns and OpenAI's prefix cache keeps hitting, instead of the old sliding window that shifted every turn and
 // re-billed the whole context uncached. Measured 29% → ~96% cache on a real 149-msg Space. (See agent/llmLog usageTotals.)
+// An entry that holds another Space's words: a lane's copy of its shared room (`sh:` id) or an answer built from one (`xroom`, set by the
+// turn that read it) — the mark rides the stored answer, since the copy itself may be absent from the next turn's history.
+const holdsOtherRoomWords = (entries) => Array.isArray(entries) && entries.some((e) => e && (e.xroom === true || (typeof e.id === 'string' && e.id.startsWith('sh:'))))
 const COMPACT_ON = () => process.env.SPACE_COMPACTION === '1'
 const COMPACT_HIGH = Number(process.env.SPACE_COMPACT_HIGH || 60)   // TRIGGER: only START folding once the window exceeds this
 const COMPACT_LOW = Number(process.env.SPACE_COMPACT_LOW || 30)     // TARGET: once triggered, drain the window down to THIS (hysteresis)
 const COMPACT_CHUNK = Number(process.env.SPACE_COMPACT_CHUNK || 30) // fold at most this-many entries per summarize call
-export async function compactedContext(room, log, { getDoc: gd = getDoc, putDoc: pd = putDoc, summarize = brainSummarize } = {}) {
+export async function compactedContext(room, log, { getDoc: gd = getDoc, putDoc: pd = putDoc, summarize = brainSummarize, onXroom = null } = {}) {
   if (!COMPACT_ON()) return renderLedger(log)
   let doc = null
   try { doc = await gd(room, 'summary') } catch { /* no key/store → behave like the window below */ }
   let cursor = Math.min(Math.max(0, (doc && doc.cursor) | 0), log.length)
   let text = (doc && typeof doc.text === 'string') ? doc.text : ''
   let changed = false
+  // OTHER SPACES' WORDS IN THE SUMMARY (sync sweep 2026-12-12 #1): a piece folded from entries that carry another Space's words keeps the
+  // mark, so a turn that reads only the summary (the entries trimmed away) still goes where such words may go
+  let xroom = !!(doc && doc.xroom === true)
   // HYSTERESIS (HIGH triggers, LOW is the target). Only START folding once the window exceeds HIGH — but then drain it
   // all the way down to LOW, not merely to just-under-HIGH. Without the LOW floor a catch-up that lands the window at
   // HIGH-1 re-folds on the very NEXT message, rewriting the summary (a prompt-prefix change) and busting the prompt
@@ -280,11 +312,13 @@ export async function compactedContext(room, log, { getDoc: gd = getDoc, putDoc:
       const piece = await summarize(renderLedger(log.slice(cursor, cursor + take), take))
       if (!piece) break // summariser failed → keep the raw window this turn (fail-safe: no data loss, just no compaction)
       text = text ? text + '\n' + piece : piece
+      if (holdsOtherRoomWords(log.slice(cursor, cursor + take))) xroom = true
       cursor += take
       changed = true
     }
   }
-  if (changed) { try { await pd(room, 'summary', { cursor, text }) } catch { /* best-effort; retried next turn */ } }
+  if (changed) { try { await pd(room, 'summary', { cursor, text, ...(xroom ? { xroom: true } : {}) }) } catch { /* best-effort; retried next turn */ } }
+  if (xroom && text && typeof onXroom === 'function') onXroom()
   const recent = renderLedger(log.slice(cursor), COMPACT_HIGH)
   return text ? `[EARLIER — running summary of the first ${cursor} messages]\n${text}\n\n[RECENT MESSAGES]\n${recent}` : recent
 }
@@ -416,7 +450,7 @@ export const sendNonceOf = (incoming) => (incoming && typeof incoming.cn === 'st
 // Every turn runs inside a usage collector (turnUsage.mjs): what its model calls used rides in the AI reply, sealed.
 export function runAsyncTurn(room, incoming, opts = {}) { return runWithTurnUsage(() => runWithTurnEvidence(() => runAsyncTurnInner(room, incoming, opts))) }
 async function runAsyncTurnInner(room, incoming, opts = {}) {
-  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false, zdr = false, sharedZdr = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
+  const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false, zdr = false, sharedZdr = false, otherRooms = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
   const stream = opts.roomStream ? roomStreamPublisher({ mk: getRoomKey(), gate: opts.roomStream === true ? null : opts.roomStream }) : null // off unless SPACE_STREAM_URL is set; a gated room passes { room, gen } and streams behind a grant
   const from = (incoming && incoming.from) || 'someone'
   let text = String((incoming && incoming.text) || '').trim()
@@ -589,6 +623,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (noEntry) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
   else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
   const publishedAt = log.length
+  if (!noEntry && earlyOk && memberEntry.replyTo) await settleQuote(room, memberEntry) // a withdrawal that landed between this turn's read and that append (sync sweep 2026-12-12)
   // ★ THE MESSAGE RIDES THE FRAME (2026-10-20, the owner: "The problem is mainly in the room I am watching. Why isn't it
   //   immediate?"): the frame said only "poll", and a confidential room's poll waited in the enclave's queue (~5 s). Now it
   //   carries the newest entry, still sealed with the room key, and its count — a device that holds count-1 draws it at
@@ -810,7 +845,9 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     partialAt = t
     flushPartial()
   }
-  const ctxText = await compactedContext(room, log) // OFF ⇒ last-window (unchanged); ON ⇒ running summary + growing window (prefix-cache friendly)
+  let xroomSummary = false // a folded summary that holds another Space's words (compactedContext)
+  const ctxText = await compactedContext(room, log, { onXroom: () => { xroomSummary = true } }) // OFF ⇒ last-window (unchanged); ON ⇒ running summary + growing window (prefix-cache friendly)
+  const readsOtherRooms = () => !!(otherRooms || bridged || opts.sharedRoom || xroomSummary || holdsOtherRoomWords(log)) // another Space's words are in this turn, its history or its summary — the answer says so (xroom) for the turns after it
   // IMAGE VISIBILITY. Native perception drags a photo into the prompt each turn (the incoming media, or ONE recent
   // ledger image), and on an image-heavy Space those pixels can dwarf the text AND break the prompt cache when they
   // change turn-to-turn — a cost compaction can't touch. Log the count + bytes + estimated vision tokens so we can size
@@ -861,6 +898,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
         : (text || (files.some((f) => !isVoiceFile(f)) ? `I shared a document (${files.filter((f) => !isVoiceFile(f)).map((f) => f.name || 'file').join(', ')}). Read it with read_file and give me a short summary.` : 'Take a look at what I just shared.')), // a voice note is not a document (voiceNote.mjs) // media-only turn → a nudge so the model engages the file/pixels
       speaker: from,
       ...(gdata ? { googleData: true } : {}), // O15 O16: spaceService.turnBrain keeps this turn under the Google data floor
+      ...(readsOtherRooms() ? { otherRooms: true } : {}), // another Space's words are in this turn (a lane's shared room, a linked one, a lane's copies): a zero-retention confidential Space answers it on the confidential route (spaceService.turnBrain)
       ...(zdrShared ? { sharedZdr: true } : {}), // sync sweep 2026-12-06: a lane reading a shared room that requires zero retention answers under that floor too
       ...(turnInstructions ? { turnInstructions } : {}), // the app's per-turn instructions — never stored, see brain.buildPrompt
       context: ctxText + widgetCtx + (bridgeContext ? '\n\n' + bridgeContext : '') + (files.length && offers('read_file') ? FILE_GUIDANCE : '') + waitingNote, // compacted (summary + window) or the last-window; + the SHARED room on a bridged lane turn; + the shared-file note AFTER the conversation, so a file turn keeps the cached prefix
@@ -920,7 +958,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (typeof opts.onUsage === 'function' && turnRecord) { try { await opts.onUsage(turnRecord) } catch { /* the reply still lands */ } }
   if (typeof opts.usageReceipt === 'function' && turnRecord) { try { await opts.usageReceipt(turnRecord) } catch { /* the reply still lands */ } } // the sender's sealed receipt (usageReceipt.mjs)
   if (reply || hasProduced || hasWidgets) {
-    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined, zdr: zdrShared ? true : undefined })
+    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined, zdr: zdrShared ? true : undefined, xroom: readsOtherRooms() ? true : undefined })
     // THE TURN CERTIFICATE (docs/turn-certificates.md): inside the enclave only (no stamp signer anywhere else), signed over
     // this reply's text, this build's PCRs, every verified model receipt and every tool call with where it ran. The
     // attestation doc that binds the signing key rides once per room per enclave boot. Best-effort: a failure here costs
@@ -953,6 +991,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // member photo entry (sealed caption-less in the early publish) is rewritten IN PLACE by id so its describe-once
   // caption persists — rewriteLedgerEntries keeps every concurrently appended box; a whole-ledger reseal would not.
   if (descChanged && memberEntry && memberEntry.id != null) { try { await rewriteLedgerEntries(room, withCaption(memberEntry)) } catch { /* the caption is a nicety; the reply must still land */ } }
+  if (!earlyOk && memberEntry && memberEntry.replyTo) await settleQuote(room, memberEntry) // not stored yet: its quote is made current before it is
   const fresh = forStore(log.slice(earlyOk ? publishedAt : publishedAt - 1))
   // ★ THE REPLY COUNTS ONLY ONCE IT IS STORED (the independent review, 2026-10-05, finding 1: this result was ignored, so
   // a store that failed here returned the reply as a success — it showed, then vanished on the next poll, and no one else
@@ -965,6 +1004,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     if (i < 2) await new Promise((r) => setTimeout(r, 150 * (i + 1)))
   }
   const notStored = !!(stored && !stored.ok && stored.reason !== 'no_store' && stored.reason !== 'no_key' && fresh.length)
+  if (!earlyOk && !notStored && memberEntry && memberEntry.replyTo) await settleQuote(room, memberEntry) // …and checked again once it is
   if (notStored) console.log(`LEDGER final append FAILED — the reply is NOT stored: ${(stored && stored.reason) || 'unknown'} ${logRoom(room)}`)
   // CLEAR LAST, and unconditionally. The finished entry is now in the ledger, so a live bubble left behind would
   // duplicate it on screen. This also covers the failure path: a stream that died after emitting deltas leaves text

@@ -13,7 +13,7 @@ import { seal, open, isEnvelope } from './envelope.mjs'
 import { getRoomKey, setRoomKey, hasAnyKey } from './roomKey.mjs'
 import { isV3, sealEntry, openEntry, readLedgerEntries, ledgerAad } from './spaceLedgerV3.mjs'
 import { parseV4Header, readAllSegments, readSegmentsFrom, tailTag, tagFromTail, writeGeneration, appendOnce, closeGeneration, rewriteSegments, touchHeader } from './ledgerSegments.mjs' // v4: the ledger in segments (docs/ledger-segments.md)
-import { recordEdits, editsFor } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
+import { recordEdits, recordRebuild, editsFor } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
 import { notifForEntry } from './notif.mjs' // Phase-4: seal the newest entry's preview under NK for content-free-but-rich push
 
 const BUCKET = process.env.MEMORY_BUCKET || ''
@@ -434,7 +434,7 @@ export async function putLedger(room, snapshot, opts = {}) {
 // entry's content changed in place — e.g. a member photo gets its describe-once caption attached AFTER it was sealed in
 // the early publish; the append path would keep the stale (caption-less) box forever. Entry order/indices are unchanged,
 // so sinceCount polls are unaffected (same boxes count, re-encrypted plaintext-identical entries).
-async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot } = {}) {
+async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot, edited } = {}) {
   const mk = getRoomKey()
   if (!mk) return false
   const entries = ledgerEntries(snapshot)
@@ -447,7 +447,8 @@ async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot } = 
     if (expectedSnapshot !== undefined && (prevRaw ?? null) !== expectedSnapshot) return false
     let prevBoxes = []
     let prevDone = null
-    try { const p = JSON.parse(prevRaw); if (isV3(p)) { prevBoxes = p.boxes; if (Number.isInteger(p.done)) prevDone = p.done } } catch { /* v1/v2/absent → migrate (prevBoxes stays []) */ }
+    let prevEd = null // the edit record: a REBUILD keeps it and names what it changed (ledgerEdits.recordRebuild)
+    try { const p = JSON.parse(prevRaw); if (isV3(p)) { prevBoxes = p.boxes; if (Number.isInteger(p.done)) prevDone = p.done; if (p.ed) prevEd = p.ed } } catch { /* v1/v2/absent → migrate (prevBoxes stays []) */ }
     // `done` = how many entries have been through a COMPLETED turn. Carried through when the caller does not
     // supply one, so an unrelated append (bridge crossing, import) cannot erase a resolution. MONOTONIC: a
     // peer hides its thinking indicator when this ADVANCES, so winding it back would re-arm every one of them.
@@ -480,9 +481,13 @@ async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot } = 
       if (box == null) return false
       boxes.push(box)
     }
+    // ⛔ THE REBUILD NAMES WHAT IT CHANGED (sync sweep 2026-12-12): `edited` = the positions the caller changed in place (the mirror's patched
+    //   copies); without it — or when entries moved (a shrink) — the record says `lost`. It used to be dropped, so a reader that had never
+    //   seen a record kept the older words of an edited or deleted message.
+    const rebuiltEd = !prevBoxes.length ? (prevEd || undefined) /* nothing stored yet: no reader holds anything to refresh */ : recordRebuild(prevEd, Array.isArray(edited) && entries.length >= prevBoxes.length ? edited.filter((i) => Number.isInteger(i) && i >= 0 && i < prevBoxes.length) : undefined)
     const body = SEGMENTS_WRITE && !sealedRooms.getStore() // a REBUILD: a whole new generation, then the header (the old one is never referenced again)
-      ? JSON.stringify(await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined))
-      : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}) })
+      ? JSON.stringify({ ...await writeGeneration(ledgerIo(room), boxes, Number.isInteger(nextDone) ? nextDone : undefined), ...(rebuiltEd ? { ed: rebuiltEd } : {}) })
+      : JSON.stringify({ v: 3, boxes, ...(Number.isInteger(nextDone) ? { done: nextDone } : {}), ...(rebuiltEd ? { ed: rebuiltEd } : {}) })
     // ⛔ A REBUILD REPLACES THE LEDGER ONLY IF NOBODY WROTE SINCE ITS READ (2026-11-07, the implicit-state-machine review): the
     //   header was written blind, so an entry another writer appended meanwhile — landed by appendLedger's compare-and-set into
     //   the old generation (or the old v3 body) — was dropped with that generation, and its writer had been told `ok`. Now the
@@ -631,7 +636,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
  *  reads the CURRENT stored ledger and touches only the boxes named, in a read→write of milliseconds. A legacy v1/v2
  *  blob is a no-op here — the next putLedger migrates it to v3 from the caller's (already migrated) log anyway.
  *  Returns the number of boxes rewritten (0 = nothing to do, or could not). */
-export async function rewriteLedgerEntries(room, replace) {
+export async function rewriteLedgerEntries(room, replace, { report = null } = {}) { // report: an object — `incomplete` is set when a segmented ledger saved some segments and gave up on another (ledgerSegments.rewriteSegments)
   if (!memoryEnabled() || !PERSISTENT) return 0
   const mk = getRoomKey()
   if (!mk) return 0
@@ -652,6 +657,7 @@ export async function rewriteLedgerEntries(room, replace) {
       let gen = v4
       for (let pass = 0; pass < 3; pass++) {
         const edited = new Set() // which boxes this edit rewrote: the header's edit record names them (ledgerEdits.mjs)
+        if (report) report.incomplete = false // each pass starts over (a generation switch makes the edit again)
         const n = await rewriteSegments(ledgerIo(room), gen, async (box, i) => {
           const aad = ledgerAad(room, i)
           const e = await openEntry(box, { mk, aad }); if (e == null) return null
@@ -659,7 +665,7 @@ export async function rewriteLedgerEntries(room, replace) {
           const sealed = await sealEntry(next, { mk, aad: LEDGER_AAD_WRITE ? aad : null })
           if (sealed != null) edited.add(i)
           return sealed
-        })
+        }, { report })
         if (n) { try { await touchHeader(ledgerIo(room), { mutate: (h) => ({ ...h, ed: recordEdits(h.ed, [...edited]) }) }) } catch { /* the edit stands; peers see it on the next change */ } } // the poll tag must move: peers refresh reactions on "changed, nothing new" — and the record says which entries (side sweep: reaction-refresh-misses-edited-history)
         let now = null; try { now = parseV4Header((await readObjectV(ledgerKey(room))).body) } catch { now = null }
         if (!now || now.gen === gen.gen) return n
