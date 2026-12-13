@@ -84,7 +84,13 @@ export async function settleQuote (room, entry, { tries = 3 } = {}) {
     }
     await new Promise((r) => setTimeout(r, 50 * (t + 1)))
   }
-  console.log('  quote not settled after the append:', logRoom(room))
+  // ⛔ NOT SETTLED → THE QUOTE LOSES ITS WORDS (sync sweep 2026-12-13, still open from 12-11 P4): both callers go on with the reply as stored, so
+  // giving up here left the withdrawn words in the room for good. Unproven current means the safe side: the stored quote keeps who and which
+  // message (the strip still reads "replying to Dana"), not what it said. One rewrite, by id, as the withdrawal's own pass does.
+  const bare = (q) => ({ key: q.key, name: q.name || '', excerpt: '', ...(q.deleted ? { deleted: true } : {}) })
+  const n = await rewriteLedgerEntries(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === entry.replyTo.key && e.replyTo.excerpt ? { ...e, replyTo: bare(e.replyTo) } : null)).catch(() => -1)
+  entry.replyTo = bare(entry.replyTo)
+  console.log('  quote not settled after the append:', logRoom(room), n === -1 ? '— its words could not be removed either' : '— stored without its words')
   return false
 }
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
