@@ -66,7 +66,7 @@ const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's
 // pass could not scrub a reply that was not stored yet. After the append the reply's stored quote is checked against the room as it is now and
 // rewritten in place when it differs: either the withdrawal's pass saw the reply (and scrubbed it) or this check sees the withdrawal.
 // → true when the stored quote is current. The entry is also made current in memory (the reply it rides is built after).
-export async function settleQuote (room, entry, { tries = 3 } = {}) {
+export async function settleQuote (room, entry, { tries = 3, rewrite = rewriteLedgerEntries, backoffMs = 50 } = {}) {
   if (!entry || !entry.replyTo || !entry.replyTo.key) return true
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
   for (let t = 0; t < tries; t++) {
@@ -79,19 +79,49 @@ export async function settleQuote (room, entry, { tries = 3 } = {}) {
       const fresh = currentQuote(mine.replyTo, cur.entries)
       entry.replyTo = fresh
       if (same(fresh, mine.replyTo)) return true
-      await rewriteLedgerEntries(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === fresh.key ? { ...e, replyTo: fresh } : null)).catch(() => 0)
+      await rewrite(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === fresh.key ? { ...e, replyTo: fresh } : null)).catch(() => 0)
       continue // read again: the stored quote must be seen current
     }
-    await new Promise((r) => setTimeout(r, 50 * (t + 1)))
+    await new Promise((r) => setTimeout(r, backoffMs * (t + 1)))
   }
   // ⛔ NOT SETTLED → THE QUOTE LOSES ITS WORDS (sync sweep 2026-12-13, still open from 12-11 P4): both callers go on with the reply as stored, so
   // giving up here left the withdrawn words in the room for good. Unproven current means the safe side: the stored quote keeps who and which
   // message (the strip still reads "replying to Dana"), not what it said. One rewrite, by id, as the withdrawal's own pass does.
   const bare = (q) => ({ key: q.key, name: q.name || '', excerpt: '', ...(q.deleted ? { deleted: true } : {}) })
-  const n = await rewriteLedgerEntries(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === entry.replyTo.key && e.replyTo.excerpt ? { ...e, replyTo: bare(e.replyTo) } : null)).catch(() => -1)
+  // …and that write is tried again when it fails (sync sweep 2026-12-14, still open from 12-11 P4: one failed write left the words for good).
+  // What still fails is healed by the room's next turn (healStaleQuotes), and the caller tries once more after the reply is stored.
+  let n = -1
+  for (let t = 0; t < 3 && n === -1; t++) {
+    if (t) await new Promise((r) => setTimeout(r, backoffMs * 2 * t))
+    n = await rewrite(room, (e) => (e && e.id === entry.id && e.ts === entry.ts && e.replyTo && e.replyTo.key === entry.replyTo.key && e.replyTo.excerpt ? { ...e, replyTo: bare(e.replyTo) } : null)).catch(() => -1)
+  }
   entry.replyTo = bare(entry.replyTo)
   console.log('  quote not settled after the append:', logRoom(room), n === -1 ? '— its words could not be removed either' : '— stored without its words')
   return false
+}
+// A STORED QUOTE THAT IS NO LONGER CURRENT, HEALED BY THE NEXT TURN (sync sweep 2026-12-14, still open from 12-11 P4): when every repair write of a
+// settle failed, the withdrawn words stayed in a reply's quote with nobody left to remove them. Each turn reads the whole room anyway: a reply
+// whose quoted message was deleted or edited since, and whose stored quote does not say so, is rewritten by id — the same words the withdrawal's
+// own pass writes (currentQuote). Only edited or deleted messages can make a quote stale, so the scan is over those. → how many were rewritten;
+// `log` (the turn's copy) is made current too. Best-effort: a failure leaves it for the next turn, never a failed turn.
+export async function healStaleQuotes (room, log) {
+  if (!Array.isArray(log)) return 0
+  const changed = log.filter((e) => e && (e.deleted || e.kind === 'deleted' || Number.isFinite(e.edited)))
+  if (!changed.length) return 0
+  const fixes = new Map() // `${id}|${ts}` of a stale reply → its current quote
+  for (const e of log) {
+    if (!e || !e.replyTo || !e.replyTo.key || e.id == null) continue
+    const fresh = currentQuote(e.replyTo, changed)
+    if (JSON.stringify(fresh) !== JSON.stringify(e.replyTo)) fixes.set(`${e.id}|${e.ts}`, fresh)
+  }
+  if (!fixes.size) return 0
+  const n = await rewriteLedgerEntries(room, (e) => {
+    const f = e && e.replyTo && fixes.get(`${e.id}|${e.ts}`)
+    return f && e.replyTo.key === f.key ? { ...e, replyTo: f } : null
+  }).catch(() => -1)
+  if (n === -1) { console.log('  stale quotes not healed (store):', logRoom(room)); return 0 }
+  for (let i = 0; i < log.length; i++) { const f = log[i] && fixes.get(`${log[i].id}|${log[i].ts}`); if (f) log[i] = { ...log[i], replyTo: f } }
+  return n
 }
 async function frameTail (room) { try { const t = await lastSealedEntry(room); return t && typeof t.box === 'string' && t.box.length <= FRAME_BOX_MAX ? { count: t.count, box: t.box } : {} } catch { return {} } }
 
@@ -601,6 +631,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   //   feed THIS turn's perception, describe-once and read_file. Measured 2026-09-18: rooms whose ledgers had grown to
   //   5–11 MB of inline attachments, re-downloaded by every device on every cold load. A blob that fails to store stays
   //   inline (storeAttachments never drops one) — the room must not lose a member's file because S3 hiccuped.
+  // a reply whose quote a failed repair left holding withdrawn words is healed now, from the room this turn read (sync sweep 2026-12-14 P4)
+  try { await healStaleQuotes(room, log) } catch { /* best-effort: the next turn heals it */ }
   const mkNow = getRoomKey()
   const [storedImages, storedFiles] = await Promise.all([storeAttachments(room, mkNow, images), storeAttachments(room, mkNow, files)])
   if (!noEntry) log.push(prune({ kind: mcp ? 'mcp' : (hasMedia ? 'media' : 'text'), id: memberId, ts: now, name: from, replyTo: currentQuote(replyTo, log), mcpName: mcp ? mcp.name : undefined, mcpArgs: mcp ? mcp.args : undefined, verified: incoming && incoming.verified ? true : undefined, emailNameVerified: incoming?.verified && incoming.vemail && String(from).trim().toLowerCase() === String(incoming.vemail).trim().toLowerCase() ? true : undefined, attestedClient: incoming && typeof incoming.attestedClient === 'string' && incoming.attestedClient ? incoming.attestedClient : undefined, attestedVersion: incoming && incoming.attestedClient && Number.isInteger(incoming.attestedVersion) ? incoming.attestedVersion : undefined, user: incoming && incoming.verified && typeof incoming.user === 'string' && incoming.user ? incoming.user : undefined, keyOnly: incoming && incoming.verified && incoming.keyOnly === true ? true : undefined, spk: incoming && incoming.vspk ? incoming.vspk : undefined, cn: sendNonceOf(incoming), md: incoming && incoming.md === true ? true : undefined, voice: incoming && incoming.voice && typeof incoming.voice === 'object' ? incoming.voice : undefined, text, images: storedImages.length ? storedImages : undefined, files: storedFiles.length ? storedFiles : undefined, widgets: locWidget ? [locWidget] : undefined }))
@@ -629,7 +661,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (noEntry) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
   else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
   const publishedAt = log.length
-  if (!noEntry && earlyOk && memberEntry.replyTo) await settleQuote(room, memberEntry) // a withdrawal that landed between this turn's read and that append (sync sweep 2026-12-12)
+  let quoteOpen = false // its quote could not be settled: tried again once the reply is stored (sync sweep 2026-12-14 P4)
+  if (!noEntry && earlyOk && memberEntry.replyTo) quoteOpen = !(await settleQuote(room, memberEntry)) // a withdrawal that landed between this turn's read and that append (sync sweep 2026-12-12)
   // ★ THE MESSAGE RIDES THE FRAME (2026-10-20, the owner: "The problem is mainly in the room I am watching. Why isn't it
   //   immediate?"): the frame said only "poll", and a confidential room's poll waited in the enclave's queue (~5 s). Now it
   //   carries the newest entry, still sealed with the room key, and its count — a device that holds count-1 draws it at
@@ -1010,7 +1043,8 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     if (i < 2) await new Promise((r) => setTimeout(r, 150 * (i + 1)))
   }
   const notStored = !!(stored && !stored.ok && stored.reason !== 'no_store' && stored.reason !== 'no_key' && fresh.length)
-  if (!earlyOk && !notStored && memberEntry && memberEntry.replyTo) await settleQuote(room, memberEntry) // …and checked again once it is
+  if (!earlyOk && !notStored && memberEntry && memberEntry.replyTo) quoteOpen = !(await settleQuote(room, memberEntry)) // …and checked again once it is
+  if (quoteOpen && !notStored) await settleQuote(room, memberEntry) // a settle that failed gets one more go: the store has had the reply's time to recover (P4)
   if (notStored) console.log(`LEDGER final append FAILED — the reply is NOT stored: ${(stored && stored.reason) || 'unknown'} ${logRoom(room)}`)
   // CLEAR LAST, and unconditionally. The finished entry is now in the ledger, so a live bubble left behind would
   // duplicate it on screen. This also covers the failure path: a stream that died after emitting deltas leaves text
