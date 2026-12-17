@@ -14,7 +14,7 @@ import { getRoomKey, setRoomKey, hasAnyKey } from './roomKey.mjs'
 import { isV3, sealEntry, openEntry, readLedgerEntries, ledgerAad } from './spaceLedgerV3.mjs'
 import { parseV4Header, readAllSegments, readSegmentsFrom, tailTag, tagFromTail, writeGeneration, appendOnce, closeGeneration, rewriteSegments, touchHeader } from './ledgerSegments.mjs' // v4: the ledger in segments (docs/ledger-segments.md)
 import { recordEdits, recordRebuild, editsFor } from './ledgerEdits.mjs' // which entries were changed in place — the poll names them (side sweep: reaction-refresh-misses-edited-history)
-import { notifForEntry } from './notif.mjs' // Phase-4: seal the newest entry's preview under NK for content-free-but-rich push
+import { notifForEntry, faceDocName, thumbOfFaceDoc } from './notif.mjs' // Phase-4: seal the newest entry's preview under NK for content-free-but-rich push
 
 const BUCKET = process.env.MEMORY_BUCKET || ''
 // TEMPORARY ROOMS (infra/temp-spaces.tf): a room whose id is namespaced `tmp-…` is "wiped when not in use". Its
@@ -520,7 +520,7 @@ async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot, edi
     // rich push WITHOUT the room mk. Only on a real new tail entry (never a reseal / no-op), best-effort — the ledger
     // write never fails for a notif error. NK can't open the ledger, so this stores no room-master authority.
     if (ok && NOTIF_KEY_WRITE && !reseal && entries.length > prevBoxes.length) {
-      try { const env = await notifForEntry(mk, entries[entries.length - 1]); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ }
+      try { const env = await notifForEntry(mk, entries[entries.length - 1], { thumb: await senderThumb(room, entries[entries.length - 1]) }); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ }
     }
     return ok // DEBUG_META sidecar is now written generically for EVERY blob inside writeObject (the ledger's `<key>.meta.json` gets entries/done)
   } catch (e) {
@@ -573,7 +573,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
       try { r = await appendOnce(ledgerIo(room), v4, read.etag, add, { seal: (e, i) => sealEntry(e, { mk, aad: LEDGER_AAD_WRITE ? ledgerAad(room, i) : null }), done, expectCount }) }
       catch (e) { return { ok: false, reason: 'write_failed', err: String((e && e.message) || e).slice(0, 120) } }
       if (r.ok) {
-        if (NOTIF_KEY_WRITE && add.length) { try { const env = await notifForEntry(mk, add[add.length - 1]); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ } }
+        if (NOTIF_KEY_WRITE && add.length) { try { const env = await notifForEntry(mk, add[add.length - 1], { thumb: await senderThumb(room, add[add.length - 1]) }); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ } }
         return r
       }
       if (r.reason === 'stale') return r
@@ -619,7 +619,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
       wrote = await writeObjectIf(key, body, read.etag)
     } catch (e) { return { ok: false, reason: 'write_failed', err: String((e && e.message) || e).slice(0, 120) } }
     if (wrote) {
-      if (NOTIF_KEY_WRITE && add.length) { try { const env = await notifForEntry(mk, add[add.length - 1]); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ } }
+      if (NOTIF_KEY_WRITE && add.length) { try { const env = await notifForEntry(mk, add[add.length - 1], { thumb: await senderThumb(room, add[add.length - 1]) }); if (env) await putNotifRaw(room, env) } catch { /* best-effort */ } }
       return { ok: true, count }
     }
     await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 25) * (1 + Math.min(attempt, 6)))) // jittered backoff, then re-read behind the winner
@@ -889,25 +889,34 @@ export async function getLedgerTag(room) {
 const ENCLAVE_STORE_BUCKET = process.env.ENCLAVE_STORE_BUCKET || ''
 const enclaveStoreKey = (key) => String(key).slice(0, 300).replace(/[^A-Za-z0-9._-]/g, '_') // mirror parent-front's sanitiser EXACTLY
 export async function getEnclaveLedgerRaw(room) {
-  if (sealedRooms.getStore()) return null
+  return (await getEnclaveLedgerRawV(room)).body
+}
+/** The confidential room's ledger WITH the tag its polls hand out (the enclave reads through the parent, whose `etag` is S3's
+ *  ETag — remoteGetV): a v3 ledger's own ETag, a v4 ledger's `tagFromTail(header, tail)`, exactly as getLedgerRawV computes it.
+ *  ⛔ THE CLEANUP'S FINAL CHECK (roomPurgeAws.matchesLedger) compared the app's reviewed etag — that tag, `o…` — with a sha of
+ *  these bytes: never equal, so every confidential Space with any history was refused `room_changed` by Remove empty Spaces
+ *  (the owner, 2026-12-16: "Remove empty Spaces is stuck"). → { body, tag } */
+export async function getEnclaveLedgerRawV(room) {
+  if (sealedRooms.getStore()) return { body: null, tag: null }
   // §TEMP-ENCLAVE: a tmp- enclave room's sealed ledger lives in the no-backup TEMP_BUCKET (parent-front routed it there,
   // not the durable enclave store) — read from the right bucket. The flattened key is identical either way.
   const b = isTempRoom(room) ? TEMP_BUCKET : ENCLAVE_STORE_BUCKET
-  if (!b) return null
+  if (!b) return { body: null, tag: null }
   try {
     const { client, GetObjectCommand } = await s3api()
     const read = async (key) => {
       try { const r = await client.send(new GetObjectCommand({ Bucket: b, Key: enclaveStoreKey(key) })); return { body: await r.Body.transformToString(), etag: r.ETag || null } }
       catch (e) { if (isAbsentErr(e)) return { body: null, etag: null }; throw e }
     }
-    const { body } = await read(ledgerKey(room))
+    const { body, etag } = await read(ledgerKey(room))
+    if (body == null) return { body: null, tag: null }
     const v4 = parseV4Header(body)
-    if (!v4) return body
+    if (!v4) return { body, tag: etag }
     // a SEGMENTED confidential ledger: the same segments, under the parent's flattened keys (read-only here)
     const all = await readAllSegments({ headerKey: ledgerKey(room), segKey: (gen, i) => segKey(room, gen, i), read }, v4)
-    return JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}), ...(v4.ed ? { ed: v4.ed } : {}) })
+    return { body: JSON.stringify({ v: 3, boxes: all.boxes, ...(all.done !== undefined ? { done: all.done } : {}), ...(v4.ed ? { ed: v4.ed } : {}) }), tag: etag ? tagFromTail(etag, all.tail) : null }
   } catch {
-    return null // NoSuchKey / absent → no stored ledger (same as getLedgerRaw)
+    return { body: null, tag: null } // NoSuchKey / absent → no stored ledger (same as getLedgerRaw)
   }
 }
 
@@ -1117,6 +1126,24 @@ export async function updateDoc(room, name, mutate, { attempts = 8, requireReada
     await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20) * (1 + Math.min(i, 4)))) // someone wrote first: re-read, re-apply
   }
   throw new Error(`doc(${name}) busy: ${attempts} conflicting writers in a row`)
+}
+// THE SENDER'S PICTURE FOR A PUSH (notif.mjs THUMB_MAX; the owner, 2026-12-16: "Ride in the push"): the tiny `th` in the sender's own `face-…`
+// doc, read once per sender per ten minutes (a warm container answers from memory). Best-effort and bounded: no key row, no doc, a removed
+// picture or a read that fails → '' and the push carries the name alone.
+const THUMB_TTL_MS = 10 * 60 * 1000, THUMB_CACHE_MAX = 400
+const thumbCache = new Map() // `${room}|${doc name}` → { th, at }
+async function senderThumb (room, entry) {
+  try {
+    const key = entry && (entry.vspk || entry.spk)
+    const id = key && typeof key.x === 'string' && typeof key.y === 'string' ? key.x + '.' + key.y : ''
+    if (!id) return ''
+    const name = await faceDocName(id), ck = room + '|' + name, hit = thumbCache.get(ck)
+    if (hit && Date.now() - hit.at < THUMB_TTL_MS) return hit.th
+    const th = thumbOfFaceDoc(await getDoc(room, name), id)
+    if (thumbCache.size >= THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value)
+    thumbCache.set(ck, { th, at: Date.now() })
+    return th
+  } catch { return '' }
 }
 /** Fetch + DECRYPT a named room doc, or null. */
 export async function getDoc(room, name) {
