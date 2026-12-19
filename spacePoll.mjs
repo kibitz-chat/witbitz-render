@@ -13,7 +13,7 @@
 // idle polling breaks idle-≈-$0 (async-rooms-cost.md) and the OS throttles it anyway.
 import { webcrypto as crypto } from 'crypto'
 import { setRoomKey } from './roomKey.mjs'
-import { getLedgerRawV, getLedgerRawFromV, getLedgerTag, getLedger, getPartialRaw, getDeviceCallRaw, getNotifRaw } from './sessionStore.mjs'
+import { getLedgerRawV, getLedgerRawFromV, getLedgerTag, getLedger, getPartialRaw, getDeviceCallRaw, getNotifRaw, getMarks as getMarksRaw } from './sessionStore.mjs'
 
 /** The in-progress reply and the turn's progress, both sealed and passed through verbatim. `partial` carries TEXT only —
  *  a client that predates the progress line reads exactly what it always did — and `partialStatus` rides beside it,
@@ -143,18 +143,38 @@ export async function pollSpaceView({ room, mk, sinceEtag, sinceCount = 0 } = {}
  *  it — the reader proves the key fits rather than taking the server's word. Serving ciphertext to an un-keyed caller
  *  reveals nothing (the same reasoning as op:'sealed'), but callers must still apply the room's READ GATE — see
  *  EMAIL_GATED_OPS in spaceService: for an email-gated Space, holding mk must not by itself buy the bytes. */
-export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit } = {}, deps = {}) {
-  const { getPartial = getPartialRaw, getDeviceCall = getDeviceCallRaw, getNotif = getNotifRaw } = deps
+export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit, sinceMark } = {}, deps = {}) {
+  const { getPartial = getPartialRaw, getDeviceCall = getDeviceCallRaw, getNotif = getNotifRaw, getMarks = getMarksRaw } = deps
   if (!room) return { status: 400 }
   // The IN-PROGRESS reply rides EVERY response, including the unchanged one. While a reply is still being written the
   // ledger does not move, so gating the partial behind `changed` would mean it never arrived — the whole point is to
   // deliver text before the entry exists. Sealed: passed through verbatim, opened by the client.
+  // THE ROOM'S CHANGE MARK rides every answer too (sessionStore.mjs bumpMarks): `mark` always, the per-thing tokens (`marks`) only when
+  // the mark moved since the reader's `sinceMark` — a reader re-reads a document or the config (keyed reads) only when its token moved.
+  // READ FIRST, on its own: every write moves the mark AFTER it lands, so a mark read before the rest can never be newer than what the
+  // rest shows — a reader that holds it misses nothing (read after them, a write between could hide behind it).
+  const marks = await getMarks(room).catch(() => null)
+  // ★ NOTHING CHANGED (the owner, 2026-12-19: "what if there is no reply?" → "Build it now"): the history, its edits, the push notice,
+  //   the documents, the record and a reply's start and end all move the mark, so a reader whose `sinceMark` is still the mark has
+  //   missed nothing — answered from the mark alone, plus the reply being written while one runs and a device call while one waits
+  //   (each still rides every answer, as before). An idle Space's read was ~7 storage reads in 3 rounds; now the mark (and the room's
+  //   record, read before this for the gates). A reader that wants the whole answer sends '0' (the clients do, once a minute).
+  if (marks && typeof sinceMark === 'string' && sinceMark !== '0' && marks.t === sinceMark && sinceEtag && !String(sinceEtag).includes('#')) { // '#': a reader paging through a long history (pageV3) — its next page is not "unchanged"
+    const [partial, deviceCall] = await Promise.all([
+      marks.live ? getPartial(room).catch(() => null) : null,
+      marks.call ? getDeviceCall(room).catch(() => null) : null,
+    ])
+    let o = { ...withTurnProgress({ status: 200, etag: sinceEtag, changed: false }, partial), mark: marks.t, unchangedByMark: true }
+    if (deviceCall) o = { ...o, deviceCall: deviceCall.box, deviceCallSeq: deviceCall.seq }
+    return o
+  }
   const [partial, deviceCall, notif] = await Promise.all([
     getPartial(room).catch(() => null),
     getDeviceCall(room).catch(() => null),
     getNotif(room).catch(() => null),
   ])
-  const withPartial = (o) => { let p = withTurnProgress(o, partial); if (deviceCall) p = { ...p, deviceCall: deviceCall.box, deviceCallSeq: deviceCall.seq }; if (notif) p = { ...p, notif: JSON.stringify(notif) }; return p }
+  const markField = marks ? (typeof sinceMark !== 'string' || marks.t === sinceMark ? { mark: marks.t } : { mark: marks.t, marks: marks.m }) : {} // the tokens only to a reader that asks (sinceMark; '0' = none yet)
+  const withPartial = (o) => { let p = { ...withTurnProgress(o, partial), ...markField }; if (deviceCall) p = { ...p, deviceCall: deviceCall.box, deviceCallSeq: deviceCall.seq }; if (notif) p = { ...p, notif: JSON.stringify(notif) }; return p }
   const read = await readLedgerForPoll(room, sinceEtag, deps, { from: sinceCount, sinceEdit })
   if (read.unchanged) return withPartial({ status: 200, etag: read.unchanged, changed: false }) // the tag alone answered: nothing read
   let sealed = read.sealed

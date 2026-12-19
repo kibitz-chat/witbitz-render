@@ -407,7 +407,7 @@ export async function purgeRoom(room) {
 }
 
 /** Store the chat ledger snapshot, SEALED under the room key. No key / not persistent ⇒ no write (fail-safe). */
-export async function putLedger(room, snapshot, opts = {}) {
+async function putLedgerCore(room, snapshot, opts = {}) {
   if (!memoryEnabled() || !PERSISTENT) return false
   if (ledgerV3WriteEnabled()) return await putLedgerV3(room, snapshot, opts)
   try {
@@ -544,7 +544,7 @@ async function putLedgerV3(room, snapshot, { done, reseal, expectedSnapshot, edi
  *  is clamped to the count); absent ⇒ the stored marker is carried. An EMPTY `entries` with done:'all' just advances
  *  the marker. → { ok:true, count } (the ledger's length after the append) | { ok:false, reason }.
  *  Under the legacy (non-v3) writer this degrades to read-snapshot → append → putLedger, serialized in-process. */
-export async function appendLedger(room, entries, { done, expectCount } = {}) {
+async function appendLedgerCore(room, entries, { done, expectCount } = {}) {
   if (!memoryEnabled() || !PERSISTENT) return { ok: false, reason: 'no_store' }
   const mk = getRoomKey()
   if (!mk) return { ok: false, reason: 'no_key' }
@@ -636,7 +636,7 @@ export async function appendLedger(room, entries, { done, expectCount } = {}) {
  *  reads the CURRENT stored ledger and touches only the boxes named, in a read→write of milliseconds. A legacy v1/v2
  *  blob is a no-op here — the next putLedger migrates it to v3 from the caller's (already migrated) log anyway.
  *  Returns the number of boxes rewritten (0 = nothing to do, or could not). */
-export async function rewriteLedgerEntries(room, replace, { report = null } = {}) { // report: an object — `incomplete` is set when a segmented ledger saved some segments and gave up on another (ledgerSegments.rewriteSegments)
+async function rewriteLedgerEntriesCore(room, replace, { report = null } = {}) { // report: an object — `incomplete` is set when a segmented ledger saved some segments and gave up on another (ledgerSegments.rewriteSegments)
   if (!memoryEnabled() || !PERSISTENT) return 0
   const mk = getRoomKey()
   if (!mk) return 0
@@ -930,7 +930,7 @@ const docKey = (room, name) => `memory/_${slug(name)}/${slug(room)}.json`
 // reader sees progress before the first word of the answer (docs/turn-progress.md). It rides the same record, so it
 // costs no extra read on the poll, and a record may carry a status with no text yet (`box` absent). A client that
 // predates it never sees it: the poll passes it through as its own field, and `partial` only ever carries text.
-export async function putPartial(room, box, seq = 0, status = null) {
+async function putPartialCore(room, box, seq = 0, status = null) {
   if (!memoryEnabled() || !PERSISTENT) return false
   try {
     if (box == null && !status) return await writeObject(partialKey(room), JSON.stringify({ v: 1, cleared: true, seq }))
@@ -1066,7 +1066,7 @@ export async function getNotifRaw(room) {
 // against its own data. `box` is sealed under mk; the client opens it, runs the tool, and posts the sealed result back
 // (op:'toolresult' → putRaw). null clears it. Singleton per room (like partial) → reads run sequentially.
 const deviceCallKey = (room) => `memory/_devicecall/${slug(room)}.json`
-export async function putDeviceCall(room, box, seq = 0) {
+async function putDeviceCallCore(room, box, seq = 0) {
   if (!memoryEnabled() || !PERSISTENT) return false
   try {
     if (box == null) return await writeObject(deviceCallKey(room), JSON.stringify({ v: 1, cleared: true, seq }))
@@ -1089,7 +1089,9 @@ export async function putDoc(room, name, snapshot) {
   try {
     const body = await encodeMemory(snapshot)
     if (body == null) return false // no room key → never persist
-    return await writeObject(docKey(room, name), body)
+    const ok = await writeObject(docKey(room, name), body)
+    if (ok) await bumpMarks(room, ['d:' + name]) // the room's change mark (below): readers re-read this doc only when it moves
+    return ok
   } catch (e) {
     console.log(`  doc(${name}) store failed:`, e && e.message)
     return false
@@ -1122,7 +1124,7 @@ export async function updateDoc(room, name, mutate, { attempts = 8, requireReada
     const out = await encodeMemory(doc)
     if (requireReadable && out == null) throw new Error('document could not be saved')
     if (out == null) return value // no room key → never persist (putDoc's rule)
-    if (await writeObjectIf(key, out, etag)) return value
+    if (await writeObjectIf(key, out, etag)) { await bumpMarks(room, ['d:' + name]); return value } // the change mark, after the write
     await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20) * (1 + Math.min(i, 4)))) // someone wrote first: re-read, re-apply
   }
   throw new Error(`doc(${name}) busy: ${attempts} conflicting writers in a row`)
@@ -1217,4 +1219,73 @@ export async function getRaw(room, name) {
   } catch {
     return null
   }
+}
+
+// ── EVERY HISTORY WRITE, THE REPLY'S START AND END, AND A DEVICE CALL MOVE THE ROOM'S CHANGE MARK (bumpMarks below; the owner,
+// 2026-12-19: "Build it now"). With them in it, an unchanged mark means NOTHING a reader is shown has changed, so the keyless read answers
+// "unchanged" from the mark alone (spacePoll.mjs pollSealedView): the room's record + the mark — and the reply being written only while
+// one runs (`live`). The reply's many writes in between stay out of the mark: only its first write and its clear move it. The push
+// notice is written only by the history writers, so `h` covers it. Each is marked AFTER its write succeeded.
+export async function putLedger(room, snapshot, opts = {}) {
+  const ok = await putLedgerCore(room, snapshot, opts)
+  if (ok) await bumpMarks(room, ['h'])
+  return ok
+}
+export async function appendLedger(room, entries, opts = {}) {
+  const r = await appendLedgerCore(room, entries, opts)
+  if (r && r.ok) await bumpMarks(room, ['h'])
+  return r
+}
+export async function rewriteLedgerEntries(room, replace, opts = {}) {
+  const r = await rewriteLedgerEntriesCore(room, replace, opts)
+  if (r) await bumpMarks(room, ['h'])
+  return r
+}
+const replyLive = new Set() // rooms whose reply this process has started (its first write moved the mark; its clear moves it again)
+export async function putPartial(room, box, seq = 0, status = null) {
+  const ok = await putPartialCore(room, box, seq, status)
+  if (!ok) return ok
+  const clearing = box == null && !status
+  if (clearing) { replyLive.delete(room); await bumpMarks(room, ['r'], { live: false }) } // a clear always: a reply started by another process ends here too
+  else if (!replyLive.has(room)) { replyLive.add(room); await bumpMarks(room, ['r'], { live: true }) }
+  return ok
+}
+export async function putDeviceCall(room, box, seq = 0) {
+  const ok = await putDeviceCallCore(room, box, seq)
+  if (ok) await bumpMarks(room, ['c'], { call: box != null }) // a parked call rides every answer while it waits (the short-cut reads it then)
+  return ok
+}
+
+// ── THE ROOM'S CHANGE MARK (the owner, 2026-12-18: "why not do the change mark for all things that change"). One small raw object per
+// room, beside its history: a token per room document (`d:<name>`), one for the sealed config (`cfg`) and one for the rest of the
+// record (`rec`), each replaced whenever that thing is written, plus `t`, replaced on every change. The keyless read carries it
+// (spacePoll.mjs pollSealedView: `mark`, and `marks` only when `t` moved since the reader's `sinceMark`), so a reader re-reads a
+// document or the config ONLY when its token moved — those reads are keyed, and in a confidential room each takes an enclave
+// worker of its own (the stress test, 2026-12-18: two timers' keyed reads were 294 of the 100-Space step's 323 failures).
+// CONTENT-BLIND: names and opaque tokens only. The host already sees which document is written and when (docKey names it).
+// Written AFTER the change it marks, compare-and-set, best effort: a lost mark only delays a reader to its slow safety re-read.
+export const MARKS_DOC = 'marks'
+export const MARKS_MAX_NAMES = 400 // the least recently changed names drop first; a reader that misses its name falls back to its timer
+const markToken = () => randomUUID().replace(/-/g, '').slice(0, 10)
+export async function bumpMarks(room, keys, { live, call } = {}) {
+  if (!room || !Array.isArray(keys) || !keys.length || !memoryEnabled() || !PERSISTENT) return false
+  for (let i = 0; i < 8; i++) {
+    let cur, etag
+    try { ({ value: cur, etag } = await getRawV(room, MARKS_DOC)) } catch { return false }
+    const m = cur && typeof cur === 'object' && cur.m && typeof cur.m === 'object' && !Array.isArray(cur.m) ? { ...cur.m } : {}
+    for (const k of keys) { delete m[k]; m[k] = markToken() } // re-inserted: the most recently changed last
+    const names = Object.keys(m)
+    for (const k of names.slice(0, Math.max(0, names.length - MARKS_MAX_NAMES))) delete m[k]
+    const isLive = typeof live === 'boolean' ? live : !!(cur && cur.live) // a reply running (putPartial's first write … its clear)
+    const isCall = typeof call === 'boolean' ? call : !!(cur && cur.call) // a device call parked (putDeviceCall)
+    try { if (await putRawIf(room, MARKS_DOC, { v: 1, t: markToken(), m, ...(isLive ? { live: true } : {}), ...(isCall ? { call: true } : {}) }, etag)) return true } catch { return false }
+    await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20) * (1 + Math.min(i, 4)))) // someone marked first
+  }
+  console.log('  marks: busy, not marked')
+  return false
+}
+/** The room's change mark → { t, m } or null (none yet, or unreadable). */
+export async function getMarks(room) {
+  const v = await getRaw(room, MARKS_DOC)
+  return v && typeof v === 'object' && typeof v.t === 'string' && v.m && typeof v.m === 'object' ? { t: v.t, m: v.m, live: v.live === true, call: v.call === true } : null
 }
