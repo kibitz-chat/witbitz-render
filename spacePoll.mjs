@@ -143,7 +143,7 @@ export async function pollSpaceView({ room, mk, sinceEtag, sinceCount = 0 } = {}
  *  it — the reader proves the key fits rather than taking the server's word. Serving ciphertext to an un-keyed caller
  *  reveals nothing (the same reasoning as op:'sealed'), but callers must still apply the room's READ GATE — see
  *  EMAIL_GATED_OPS in spaceService: for an email-gated Space, holding mk must not by itself buy the bytes. */
-export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit, sinceMark } = {}, deps = {}) {
+export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit, sinceMark, markOnly } = {}, deps = {}) {
   const { getPartial = getPartialRaw, getDeviceCall = getDeviceCallRaw, getNotif = getNotifRaw, getMarks = getMarksRaw } = deps
   if (!room) return { status: 400 }
   // The IN-PROGRESS reply rides EVERY response, including the unchanged one. While a reply is still being written the
@@ -159,7 +159,10 @@ export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit, s
   //   missed nothing — answered from the mark alone, plus the reply being written while one runs and a device call while one waits
   //   (each still rides every answer, as before). An idle Space's read was ~7 storage reads in 3 rounds; now the mark (and the room's
   //   record, read before this for the gates). A reader that wants the whole answer sends '0' (the clients do, once a minute).
-  if (marks && typeof sinceMark === 'string' && sinceMark !== '0' && marks.t === sinceMark && sinceEtag && !String(sinceEtag).includes('#')) { // '#': a reader paging through a long history (pageV3) — its next page is not "unchanged"
+  //   ONLY TO A READER THAT ASKS (`markOnly`; sync sweep 12-19 #7): a mark write is best effort, so a lost one leaves the mark naming
+  //   the old state — a reader that reads everything once a minute misses the change for that long, but SDK 4.24.1 sends its mark for
+  //   ever and never asks for the whole read: answered from the mark, it would miss the change for good. It gets the full read.
+  if (markOnly === true && marks && typeof sinceMark === 'string' && sinceMark !== '0' && marks.t === sinceMark && sinceEtag && !String(sinceEtag).includes('#')) { // '#': a reader paging through a long history (pageV3) — its next page is not "unchanged"
     const [partial, deviceCall] = await Promise.all([
       marks.live ? getPartial(room).catch(() => null) : null,
       marks.call ? getDeviceCall(room).catch(() => null) : null,
