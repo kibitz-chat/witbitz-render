@@ -60,7 +60,7 @@ import { pendingProposals, waitingAddEvents } from './delegatedAuthority.mjs' //
 import { frankEntry } from './franking.mjs' // a report Witbitz can check and nobody else can (docs/report-and-block.md §2)
 import { lastSealedEntry } from './spacePoll.mjs' // the newest sealed entry rides the stream frame (frameTail)
 import { holdsGoogleHistory } from './googleDataFloor.mjs' // an answer built from Google Calendar data marks the room's history (O15 O16)
-import { setTurnPrivacyFloor, markTurnGoogleData } from './tenantLlmContext.mjs' // the turn's floor for its helper calls (sync sweep 2026-12-06)
+import { setTurnPrivacyFloor, markTurnGoogleData, withFilesToAllow } from './tenantLlmContext.mjs' // the turn's floor for its helper calls (sync sweep 2026-12-06)
 const FRAME_BOX_MAX = 40_000 // under roomStream's MAX_FRAME with the envelope's room; larger → the bare frame, the device polls
 // ⛔ A REPLY QUOTES THE MESSAGE AS IT IS WHEN IT IS STORED (sync sweep 2026-12-12, still open from 12-11): the turn resolved the quote against the
 // ledger it read at its start, so a delete or edit that landed between that read and the append put the withdrawn words back — the withdrawal's own
@@ -1033,7 +1033,10 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
       if (made.length) reply = proposalNote(made.map((p) => p.action))
     } catch { /* the note is a courtesy; a store hiccup keeps whatever the turn had */ }
   }
-  if (timedOut) reply = reply ? reply + '\n\n_' + OUT_OF_TIME_NOTE + '_' : OUT_OF_TIME_NOTE // the reader is told why it ends there — never silence
+  if (timedOut) reply = reply ? reply + '\n\n*' + OUT_OF_TIME_NOTE + '*' : OUT_OF_TIME_NOTE // the reader is told why it ends there — never silence
+  // A Google file the person has not let the connection open yet (googleFiles.js): the button that lets them, under the answer. The server's
+  // own words — a model asked to write the link would sometimes not, or invent one.
+  if (!stopped) reply = withFilesToAllow(reply)
   // Tag the reply with any widgets this turn produced (show_places/add_place) → the client renders a live card per
   // widget-bearing message. `artifacts` is populated by the room's tool executor DURING respond() above.
   const hasProduced = Array.isArray(producedFiles) && producedFiles.length
