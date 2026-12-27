@@ -1,1 +1,1 @@
-kibitz-chat/witbitz @ c48e4f4bf6c8a04633b0229a5007ce315369fb5c (agent/*.mjs at that commit — the turn enclave audited 2026-12-25, PCR16 c8c0fc78…, audit verdict in /audit/turn-enclave.jsonl)
+kibitz-chat/witbitz @ bc9d5c6d5c60476e566f1b43665d00c8e62ba2c0 (agent/*.mjs at that commit — the turn enclave audited 2026-12-27, PCR16 485f393a…, audit verdict in /audit/turn-enclave.jsonl)

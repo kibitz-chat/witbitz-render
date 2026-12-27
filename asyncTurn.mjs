@@ -275,7 +275,8 @@ const LOCATION_WORDS = new Set(['📍 Location', '📍 Live location'])
 function locMark (l) {
   if (!l || typeof l !== 'object' || !Number.isFinite(l.lat) || !Number.isFinite(l.lng)) return ''
   const where = `${l.label ? String(l.label).slice(0, 80) + ' — ' : ''}lat ${l.lat.toFixed(5)}, lng ${l.lng.toFixed(5)}`
-  if (l.live && Number.isFinite(l.live.until)) return `[shares their live location on the map in this message, until ${utcStamp(l.live.until) || 'its time'}; it started at ${where}]`
+  if (l.live && l.live.map && Number.isFinite(l.live.until)) return `[shares their live location on the map in this message, until ${utcStamp(l.live.until) || 'its time'}; it started at ${where}]`
+  if (l.live && Number.isFinite(l.live.until)) return `[shared their live location in the Space it was sent in, until ${utcStamp(l.live.until) || 'its time'}; it started at ${where}]` // a copy (a lane's mirror) has no map of its own
   return `[shared their location: ${where} — the place for "near me"]`
 }
 export function renderLedger(ledger, limit = CONTEXT_ENTRIES) {
@@ -652,7 +653,9 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // to be had, the refusal is the answer and the room is untouched — never a free question.
   if (typeof opts.beforeModel === 'function') {
     const describes = process.env.SPACE_IMAGE_DESCRIBE !== '0' && images.length > 0
-    const answers = agentReplies !== false && (!!cont || !!mcp || mode !== 'ondemand' || addressesAgent(text, agentName, { mentionOnly: true, people }))
+    // a location or a voice message alone is posted silently in every mode (onlyLocation / onlyVoice above): no model answers it, so it costs
+    // the visitor no question — counted, it spent one, and at the limit it was refused and never posted (sync sweep 2026-12-25 #12)
+    const answers = agentReplies !== false && !onlyVoice && !onlyLocation && (!!cont || !!mcp || mode !== 'ondemand' || addressesAgent(text, agentName, { mentionOnly: true, people }))
     if (describes || answers) {
       let g = null
       try { g = await opts.beforeModel() } catch { g = null }
