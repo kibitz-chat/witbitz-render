@@ -63,7 +63,7 @@ async function readLedgerForPoll(room, sinceEtag, deps, part = null) {
     if (tag && tagEtag(tag) === sinceEtag) return { unchanged: sinceEtag }
   }
   const v = (await getRawV(room).catch(() => null)) || {}
-  if (v.body == null) return { sealed: null }
+  if (v.body == null) return { sealed: null, ...(v.absent === true ? { absent: true } : {}) }
   return { sealed: v.body, etag: v.tag ? tagEtag(v.tag) : await etagOf(v.body) }
 }
 
@@ -181,7 +181,9 @@ export async function pollSealedView({ room, sinceEtag, sinceCount, sinceEdit, s
   const read = await readLedgerForPoll(room, sinceEtag, deps, { from: sinceCount, sinceEdit })
   if (read.unchanged) return withPartial({ status: 200, etag: read.unchanged, changed: false }) // the tag alone answered: nothing read
   let sealed = read.sealed
-  if (sealed == null) return withPartial({ status: 200, changed: false }) // a fresh, message-less room is EMPTY, not 404 (same reasoning as pollSpaceView)
+  // a fresh, message-less room is EMPTY, not 404 (same reasoning as pollSpaceView). `empty`: the STORE says there is no history — never a read
+  // that failed, which looks the same without it (Delete my account deletes a Space nobody wrote in on this word: the owner, 2026-12-28)
+  if (sealed == null) return withPartial({ status: 200, changed: false, ...(read.absent ? { empty: true } : {}) })
   let etag = read.etag
   if (sinceEtag && sinceEtag === etag) return withPartial({ status: 200, etag, changed: false })
   // v3 per-entry ledger → hand back only boxes[sinceCount:] + the total count (a pure index slice, still content-blind:

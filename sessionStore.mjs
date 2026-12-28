@@ -820,9 +820,9 @@ export async function getLedgerRaw(room) {
 export async function getLedgerRawV(room) {
   if (!memoryEnabled() || !PERSISTENT) return { body: null, tag: null }
   try {
-    if (sealedRooms.getStore() || LOCAL_DIR) { const raw = await readObject(ledgerKey(room)); return { body: raw == null ? raw : await assembleLedger(room, raw), tag: null } }
+    if (sealedRooms.getStore() || LOCAL_DIR) { let raw; try { raw = await readObject(ledgerKey(room)) } catch (e) { if (isAbsentErr(e)) return { body: null, tag: null, absent: true }; throw e } return raw == null ? { body: raw, tag: null, absent: true } : { body: await assembleLedger(room, raw), tag: null } }
     const { body, etag } = await readObjectV(ledgerKey(room)) // S3, or the enclave's parent (REMOTE: its tags change on every write too — remoteGetV)
-    if (body == null) return { body, tag: null }
+    if (body == null) return { body, tag: null, absent: true } // the STORE said there is none (a failed read throws → below, without the mark)
     const v4 = parseV4Header(body)
     if (!v4) return { body, tag: etag }
     const all = await readAllSegments(ledgerIo(room), v4) // the tag names the TAIL: an append changes only that segment

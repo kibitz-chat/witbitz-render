@@ -387,8 +387,8 @@ const widgetForAgent = (w) => {
     return (head + st.days.map((d) => `${(d && d.name) || 'Day'}: ${((d && d.items) || []).map((i) => `${i && i.when ? i.when + ' — ' : ''}${(i && i.text) || ''}`).filter(Boolean).join('; ')}`).join('\n')).slice(0, 3500)
   }
   if (st && Array.isArray(st.places) && st.places.length) {
-    // names + the rating it actually chose on + who shortlisted what — the parts a follow-up question is about
-    return st.places.map((p) => `${(p && p.name) || 'place'}${p && Number.isFinite(p.rating) ? ` ★${p.rating}` : ''}${p && p.chosen ? ' (shortlisted)' : ''}`).join(', ').slice(0, 1200)
+    // names + the rating it actually chose on — the parts a follow-up question is about (the shortlist is gone, the owner 2026-12-28)
+    return st.places.map((p) => `${(p && p.name) || 'place'}${p && Number.isFinite(p.rating) ? ` ★${p.rating}` : ''}`).join(', ').slice(0, 1200)
   }
   // a CHART: its figures, not only its labels — a follow-up "make March 40" needs the values it must keep (side sweep:
   // chart-followup-context-omits-values); a missing point reads "—", never 0 (as the card draws it: a gap)
