@@ -407,8 +407,13 @@ const widgetForAgent = (w) => {
 // getDoc, so trimming/compacting the conversation can never drop a widget the room still holds. The itinerary is a
 // singleton and the thing most often discussed, so it is pinned in even past the last-few window — a room with four
 // maps must not cost the agent the plan. Exported + dependency-injected (getDoc) so the invariant is unit-testable.
-export async function widgetContext(room, log, { getDoc: gd = getDoc, sharedRoom = null, onZdr = null } = {}) {
+export async function widgetContext(room, log, { getDoc: gd0 = getDoc, sharedRoom = null, onZdr = null } = {}) {
   let widgetCtx = ''
+  // THE DOCUMENTS READ AT ONCE, used in their order (the owner, 2026-12-29: "The biggest is the turn itself"; measured: the widgets and the
+  // location were read one after the other before the model could start). A read is started once and kept; a failed one fails where it is used.
+  const started = new Map()
+  const gd = (r, n) => { if (r !== room) return gd0(r, n); if (!started.has(n)) { const p = Promise.resolve().then(() => gd0(r, n)); p.catch(() => {}); started.set(n, p) } return started.get(n) }
+  const early = ['location', ...(sharedRoom ? ['sharedviews'] : [])]
   try {
     const names = []
     for (const e of log) for (const w of (Array.isArray(e && e.widgets) ? e.widgets : [])) {
@@ -422,6 +427,7 @@ export async function widgetContext(room, log, { getDoc: gd = getDoc, sharedRoom
     if (names.includes('itinerary') && !keep.includes('itinerary')) keep.push('itinerary')
     // …and neither may the Space's mini-apps (the newest three): "I bought the milk" weeks later must still reach the list
     for (const n of names.filter((x) => /^app-/.test(x)).slice(-3)) if (!keep.includes(n)) keep.push(n)
+    for (const n of [...keep.filter((x) => !/^app-/.test(x)), ...early]) gd(room, n) // started now, read below in order
     let budget = 6000
     let appMembers = null // read once, only when an app is in context
     for (const n of keep) {
@@ -538,8 +544,15 @@ export const sendNonceOf = (incoming) => (incoming && typeof incoming.cn === 'st
  *  text AND no media) or a blank reply is a no-op for that half. If mk isn't set, getLedger returns null / putLedger
  *  no-ops (fail-safe: no plaintext is ever written, and the turn simply can't persist). */
 // Every turn runs inside a usage collector (turnUsage.mjs): what its model calls used rides in the AI reply, sealed.
-export function runAsyncTurn(room, incoming, opts = {}) { return runWithTurnUsage(() => runWithTurnEvidence(() => runAsyncTurnInner(room, incoming, opts))) }
-async function runAsyncTurnInner(room, incoming, opts = {}) {
+// THE MEMBER'S MESSAGE IS STORED BESIDE THE MODEL (a turn certain to answer; runAsyncTurnInner `held`): whatever the turn does after it —
+// an answer, a model error, a refusal —, it ends only once that store has, so a turn's process never exits with the message unstored.
+export function runAsyncTurn(room, incoming, opts = {}) {
+  return runWithTurnUsage(() => runWithTurnEvidence(async () => {
+    const held = []
+    try { return await runAsyncTurnInner(room, incoming, opts, held) } finally { for (const p of held) { try { await p } catch { /* logged where it ran */ } } }
+  }))
+}
+async function runAsyncTurnInner(room, incoming, opts = {}, held = []) {
   const { respond = brainRespond, shouldReply = brainShouldReply, describeImage = brainDescribeImage, now = Date.now(), agentName = 'Assistant', persona = '', offeredTools, artifacts = [], producedFiles = [], producedSources = [], challengeJti, bridgeContext = '', turnInstructions = '', bridged = false, agentReplies = true, mode = 'auto', stopKey = '', participants = null, turnBudgetMs = null, framing = '', showPrompt = false, pointToHelp = false, googleData = false, sharedGoogleData = false, zdr = false, sharedZdr = false, otherRooms = false } = opts // config-less fallback = the generic Assistant, NOT a random 'Comedian' (an M1 leftover) — a room whose config didn't reach the turn (e.g. the enclave-tier config-seal gap) degrades sensibly. `stopKey` = the prompter's per-turn cancel nonce (see STOP below)
   const stream = opts.roomStream ? roomStreamPublisher({ mk: getRoomKey(), gate: opts.roomStream === true ? null : opts.roomStream }) : null // off unless SPACE_STREAM_URL is set; a gated room passes { room, gen } and streams behind a grant
   const from = (incoming && incoming.from) || 'someone'
@@ -671,6 +684,27 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     try { claimed = await claimTurnId(room, memberId) } catch (e) { const err = new Error('turn claim unavailable — ' + String((e && e.message) || e).slice(0, 120)); err.code = 'store_unavailable'; throw err }
     if (!claimed) return { reply: '', entries: log.length, replayed: true }
   }
+  // ★ "WORKING ON IT…" AT ONCE (the owner, 2026-12-29: "We need to make the delay much better" → "The biggest is the turn itself"). Measured
+  //   on the dev server with the store at 40 ms a call: the status was written after 24 store calls in a row — storing the message, the
+  //   change marks, the widgets, the summary — 1.1 s, production's 1.2–2.2 s. A turn CERTAIN to answer (the room always answers, the
+  //   message is addressed to the assistant, or one person is in it) writes it now, beside those steps; the later write is the same status.
+  //   An Auto room's group gate may still say no, and a muted or quiet message runs no model: those keep the status where it was.
+  let earlySeq = 0, earlyThinkP = null, certainEarly = false
+  {
+    const addressedEarly = !!cont || !!mcp || addressesAgent(text, agentName, { mentionOnly: mode === 'ondemand', people })
+    const certain = !quietEarly && agentReplies !== false && !onlyVoice && !onlyLocation &&
+      (mode === 'always' || addressedEarly || (mode !== 'ondemand' && Number.isInteger(participants) && participants >= 0 && participants < 2))
+    certainEarly = certain
+    if (certain) {
+      earlyThinkP = (async () => {
+        try {
+          const s = JSON.stringify({ v: 1, phase: 'thinking', since: now })
+          if (stream) stream.partial({ pseq: earlySeq + 1, text: '', step: JSON.parse(s) }) // the frame first: whoever watches sees it before the write lands
+          await putPartial(room, null, ++earlySeq, JSON.stringify(await sealEnvelope(s, { mk: getRoomKey() })))
+        } catch { /* a status never costs the turn */ }
+      })()
+    }
+  }
 
 
   // A LOCATION IN A MESSAGE (the owner, 2026-12-24: "build the Location item in the + menu"): the message carries it — where the member
@@ -720,6 +754,20 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // that signed) — sealed for Witbitz alone, inside the entry. A report of this message is then provable to us, and to nobody else.
   if (!noEntry) log[log.length - 1] = await frankEntry(room, log[log.length - 1], { email: incoming && incoming.verified ? incoming.vemail : undefined, user: incoming && incoming.verified ? incoming.user : undefined, spk: incoming && incoming.vspk, verified: !!(incoming && incoming.verified) })
   const memberEntry = noEntry ? null : log[log.length - 1] // a continuation or an answer adds no member message
+  // ★ WHAT THE MODEL NEEDS, READ BESIDE THE MESSAGE'S STORE (the owner, 2026-12-29: "The biggest is the turn itself"; measured: the model
+  //   started only after storing the message, the widgets, the summary and the waiting cards — ~11 store calls in a row). A turn certain
+  //   to answer starts these reads now; the turn waits for them where it used them before. The summary still starts only after the widgets:
+  //   a shared view can put the turn under the zero-retention floor, and the summary's model call must already be under it.
+  let xroomSummary = false // a folded summary that holds another Space's words (compactedContext)
+  const settled = (p) => p.then((v) => ({ v }), (e) => ({ e })) // held, not left unhandled; unwrapped where it is used
+  const unwrap = (r) => { if (r.e) throw r.e; return r.v }
+  let widgetS = null, ctxS = null, pendingS = null
+  if (certainEarly) {
+    const wp = widgetContext(room, log, { sharedRoom: opts.sharedRoom, onZdr: () => { if (!zdrShared) { zdrShared = true; setTurnPrivacyFloor('zdr') } } })
+    widgetS = settled(wp)
+    ctxS = settled(widgetS.then(() => compactedContext(room, log, { onXroom: () => { xroomSummary = true } })))
+    pendingS = settled(pendingProposals(room))
+  }
   // A message CERTAIN to stay quiet — the assistant muted, or On demand with no @-mention — and with nothing to describe:
   // its turn completes with this write. So the "turn completed" mark rides the same append (no second read-and-rewrite of
   // the room's history at the end), and the model's context (widgetContext: three docs) is never read (2026-11-05, the
@@ -727,15 +775,24 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // (onlyVoice / quietEarly: decided above, before the claim)
   let earlyOk = false
   if (noEntry) earlyOk = true // nothing of the member's to publish: the reply is the only new entry
-  else try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
+  // ★ BESIDE THE MODEL, NOT BEFORE IT (the owner, 2026-12-29: "The biggest is the turn itself"; measured: this store was 7 store calls in a
+  //   row, ~0.3 s at 40 ms a call, before the model could start). A turn certain to answer stores the message while the model works; what
+  //   needs it stored — its frame, its quote, the reply's store — waits for it (earlyP), and runAsyncTurn waits for it whatever happens.
+  let earlyP = null
+  if (!noEntry && certainEarly) { earlyP = (async () => { try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) } })(); held.push(earlyP) }
+  else if (!noEntry) try { const ap = await appendLedger(room, forStore([memberEntry]), quietEarly ? { done: 'all' } : undefined); earlyOk = !!(ap && ap.ok); if (!earlyOk) console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + ((ap && ap.reason) || 'unknown')) } catch (e) { console.log('LEDGER early-publish FAILED — the member message is not stored yet: ' + String((e && e.message) || e).slice(0, 200)) }
   const publishedAt = log.length
   let quoteOpen = false // its quote could not be settled: tried again once the reply is stored (sync sweep 2026-12-14 P4)
-  if (!noEntry && earlyOk && memberEntry.replyTo) quoteOpen = !(await settleQuote(room, memberEntry)) // a withdrawal that landed between this turn's read and that append (sync sweep 2026-12-12)
+  const afterPublish = async () => {
+    if (!noEntry && earlyOk && memberEntry.replyTo) quoteOpen = !(await settleQuote(room, memberEntry)) // a withdrawal that landed between this turn's read and that append (sync sweep 2026-12-12)
   // ★ THE MESSAGE RIDES THE FRAME (2026-10-20, the owner: "The problem is mainly in the room I am watching. Why isn't it
   //   immediate?"): the frame said only "poll", and a confidential room's poll waited in the enclave's queue (~5 s). Now it
   //   carries the newest entry, still sealed with the room key, and its count — a device that holds count-1 draws it at
   //   once (l1-worker.js frameTails) and still polls behind it. Too large, or no ledger: the bare frame, as before.
-  if (stream && earlyOk && !noEntry) stream.publish({ k: 'entries', ...(opts.noFrameTail ? {} : await frameTail(room)) }) // the member's message is in the ledger — everyone viewing draws it (or polls it once)
+    if (stream && earlyOk && !noEntry) stream.publish({ k: 'entries', ...(opts.noFrameTail ? {} : await frameTail(room)) }) // the member's message is in the ledger — everyone viewing draws it (or polls it once)
+  }
+  // the frame and the quote follow the store; beside the model, they ride its promise
+  if (earlyP) { earlyP = earlyP.then(afterPublish); held.push(earlyP) } else await afterPublish()
   // MIGRATE OLDER ENTRIES' inline attachments out of the ledger, a bounded amount per turn, in parallel with the reply
   // (S3 puts against an LLM wait — free latency). Only entries with an `id` are rewritable in place (rewriteLedgerEntries
   // finds them by id in the CURRENT stored ledger, so a box appended meanwhile by someone else is kept). Awaited before
@@ -769,7 +826,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // to change them. Sourced from the FULL log + fresh getDoc (see widgetContext), so it is independent of the compacted
   // conversation window above: trimming/compacting chat never drops a widget the room still holds, and the itinerary is
   // pinned in even past the last-few window. Guarded (key is live here); no widget → empty string.
-  const widgetCtx = quietEarly ? '' : await widgetContext(room, log, { sharedRoom: opts.sharedRoom, onZdr: () => { if (!zdrShared) { zdrShared = true; setTurnPrivacyFloor('zdr') } } }) // a quiet message runs no model: nothing to fold in
+  const widgetCtx = quietEarly ? '' : widgetS ? unwrap(await widgetS) : await widgetContext(room, log, { sharedRoom: opts.sharedRoom, onZdr: () => { if (!zdrShared) { zdrShared = true; setTurnPrivacyFloor('zdr') } } }) // a quiet message runs no model: nothing to fold in
   // SMART CHIME-IN: in a GROUP (2+ distinct human speakers), if the message isn't directly aimed at the agent (no name /
   // @-mention), a DEDICATED cheap gate decides whether it should reply — biased hard to silence, and ISOLATED from the
   // "be helpful" reply framing that otherwise drags it into answering people talking to each other. SILENT → post nothing
@@ -801,7 +858,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // ⚙ chip isn't addressed by name, so it stays silent (broke re-invoke / a second search or re-curate).
   const addressed = !!cont || !!mcp || addressesAgent(text, agentName, { mentionOnly: mode === 'ondemand', people }) // ondemand: an explicit @-mention only — talking ABOUT the assistant is not talking TO it
   let speak = true
-  let decidingP = null, decidingSeq = 0 // Auto's "Deciding whether to reply…" status while its gate runs (below)
+  let decidingP = null, decidingSeq = earlySeq // Auto's "Deciding whether to reply…" status while its gate runs (below)
   let speakers = null   // distinct HUMAN speakers, computed only on the 'auto' path — reported so a wrong room shape is visible
   let speakersFrom = '' // 'roster' | 'ledger' — WHICH rule produced that number; they are debugged in different places
   let quietCode = ''    // which of the two 'did not speak' causes this was
@@ -955,8 +1012,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
     partialAt = t
     flushPartial()
   }
-  let xroomSummary = false // a folded summary that holds another Space's words (compactedContext)
-  const ctxText = await compactedContext(room, log, { onXroom: () => { xroomSummary = true } }) // OFF ⇒ last-window (unchanged); ON ⇒ running summary + growing window (prefix-cache friendly)
+  const ctxText = ctxS ? unwrap(await ctxS) : await compactedContext(room, log, { onXroom: () => { xroomSummary = true } }) // OFF ⇒ last-window (unchanged); ON ⇒ running summary + growing window (prefix-cache friendly)
   const readsOtherRooms = () => !!(otherRooms || bridged || opts.sharedRoom || xroomSummary || holdsOtherRoomWords(log)) // another Space's words are in this turn, its history or its summary — the answer says so (xroom) for the turns after it
   // IMAGE VISIBILITY. Native perception drags a photo into the prompt each turn (the incoming media, or ONE recent
   // ledger image), and on an image-heavy Space those pixels can dwarf the text AND break the prompt cache when they
@@ -982,13 +1038,14 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   const builder = framing === 'builder' // builder mode: the app's persona only — none of the Spaces guidance below
   // THE ROOM'S PLATFORM TOOLS (spaceService offeredPlatformNames): guidance only for what this turn offers. Absent = all.
   const offers = (name) => !Array.isArray(offeredTools) || offeredTools.includes(name)
+  if (earlyThinkP) { await earlyThinkP; partialSeq = Math.max(partialSeq, earlySeq) } // the early status is stored before a later one can overtake it
   step = { phase: 'thinking' }; flushPartial() // "Working on it…" on every member's screen from the first poll, not after the model's first word
   // HEARTBEAT: a model can think for a minute without a single write. Rewriting the record every 10 s keeps its `at`
   // fresh, and the poll drops a status older than 45 s — so a turn that died without clearing cannot leave a
   // "Working on it…" on anyone's screen (spacePoll.withTurnProgress).
   stepTimer = setInterval(flushPartial, 10_000)
   let waitingNote = '' // the add_event cards still waiting, with their ids (waitingCardsNote); a store hiccup → no note, never a failed turn
-  try { waitingNote = waitingCardsNote(await pendingProposals(room), Date.now()) } catch { /* a courtesy */ }
+  try { waitingNote = waitingCardsNote(pendingS ? unwrap(await pendingS) : await pendingProposals(room), Date.now()) } catch { /* a courtesy */ }
   try {
     respondOut = await respond({
       kind: 'reply',
@@ -1071,7 +1128,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   if (typeof opts.onUsage === 'function' && turnRecord) { try { await opts.onUsage(turnRecord) } catch { /* the reply still lands */ } }
   if (typeof opts.usageReceipt === 'function' && turnRecord) { try { await opts.usageReceipt(turnRecord) } catch { /* the reply still lands */ } } // the sender's sealed receipt (usageReceipt.mjs)
   if (reply || hasProduced || hasWidgets) {
-    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined, zdr: zdrShared ? true : undefined, xroom: readsOtherRooms() ? true : undefined })
+    const replyEntry = prune({ kind: 'text', id: `async:${now}:r`, ts: now + 1, name: agentName, text: reply || (hasProduced ? `📄 ${producedFiles.map((f) => f.name).join(', ')}` : widgetWords), self: true, stopped: stopped ? true : undefined, timedOut: timedOut ? true : undefined, widgets: Array.isArray(artifacts) && artifacts.length ? artifacts.slice() : undefined, files: hasProduced ? producedFiles.slice() : undefined, sources: srcOut.length ? srcOut.slice(0, 12) : undefined, usage: turnRecord, gdata: gdata ? true : undefined, zdr: zdrShared ? true : undefined, xroom: readsOtherRooms() ? true : undefined, star: opts.starHome === true ? true : undefined /* Star's reply in its home: its notification wears the ✦ (starPicture.mjs) */ })
     // THE TURN CERTIFICATE (docs/turn-certificates.md): inside the enclave only (no stamp signer anywhere else), signed over
     // this reply's text, this build's PCRs, every verified model receipt and every tool call with where it ran. The
     // attestation doc that binds the signing key rides once per room per enclave boot. Best-effort: a failure here costs
@@ -1104,6 +1161,7 @@ async function runAsyncTurnInner(room, incoming, opts = {}) {
   // member photo entry (sealed caption-less in the early publish) is rewritten IN PLACE by id so its describe-once
   // caption persists — rewriteLedgerEntries keeps every concurrently appended box; a whole-ledger reseal would not.
   if (descChanged && memberEntry && memberEntry.id != null) { try { await rewriteLedgerEntries(room, withCaption(memberEntry)) } catch { /* the caption is a nicety; the reply must still land */ } }
+  if (earlyP) await earlyP // the member's message, stored beside the model: the reply goes after it
   if (!earlyOk && memberEntry && memberEntry.replyTo) await settleQuote(room, memberEntry) // not stored yet: its quote is made current before it is
   const fresh = forStore(log.slice(earlyOk ? publishedAt : publishedAt - 1))
   // ★ THE REPLY COUNTS ONLY ONCE IT IS STORED (the independent review, 2026-10-05, finding 1: this result was ignored, so

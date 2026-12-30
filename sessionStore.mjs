@@ -1041,11 +1041,13 @@ const CLAIMS_DOC = 'turnclaims'
 const CLAIMS_MAX = 500
 export async function claimTurnId(room, id) {
   if (!memoryEnabled() || !PERSISTENT || !hasAnyKey()) return true // nothing is stored on this tier — nothing to replay against
+  // NO CHANGE MARK (the owner, 2026-12-29: "The biggest is the turn itself"): no reader follows this document (a member cannot even read it
+  // through op state — spaceService SERVER_DOCS), and moving the mark cost two store calls in a row before the model could start
   return updateDoc(room, CLAIMS_DOC, (cur) => {
     const ids = Array.isArray(cur && cur.ids) ? cur.ids : []
     if (ids.includes(id)) return { value: false }
     return { doc: { v: 1, ids: [...ids, id].slice(-CLAIMS_MAX) }, value: true }
-  })
+  }, { mark: false })
 }
 
 // ── NOTIFICATION-ONLY-KEY preview (Phase 4) — the newest entry sealed under NK=HKDF(mk,'notif'), stored VERBATIM so the
@@ -1108,7 +1110,7 @@ export async function putDoc(room, name, snapshot) {
  * ⚑ A doc that exists but opens to null (legacy plaintext, a foreign seal) is treated as ABSENT and replaced — the same
  *   "resume clean" rule getDoc → putDoc always applied. Only the RACE is new here, not the recovery policy.
  */
-export async function updateDoc(room, name, mutate, { attempts = 8, requireReadable = false } = {}) {
+export async function updateDoc(room, name, mutate, { attempts = 8, requireReadable = false, mark = true } = {}) {
   if (!memoryEnabled() || !PERSISTENT || !hasAnyKey()) {
     if (requireReadable) throw new Error('document store unavailable')
     return (await mutate(null)).value
@@ -1124,7 +1126,7 @@ export async function updateDoc(room, name, mutate, { attempts = 8, requireReada
     const out = await encodeMemory(doc)
     if (requireReadable && out == null) throw new Error('document could not be saved')
     if (out == null) return value // no room key → never persist (putDoc's rule)
-    if (await writeObjectIf(key, out, etag)) { await bumpMarks(room, ['d:' + name]); return value } // the change mark, after the write
+    if (await writeObjectIf(key, out, etag)) { if (mark) await bumpMarks(room, ['d:' + name]); return value } // the change mark, after the write (`mark: false`: a document no reader follows)
     await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20) * (1 + Math.min(i, 4)))) // someone wrote first: re-read, re-apply
   }
   throw new Error(`doc(${name}) busy: ${attempts} conflicting writers in a row`)
